@@ -45,6 +45,7 @@ pub fn key(item: &Item) -> Option<String> {
     let (kind, value) = match item.kind {
         Kind::Agent => ("agent", item.get("agent")),
         Kind::Skill => ("skill", item.get("name")),
+        Kind::Mcp => ("mcp", item.get("name")),
         // An application is named by its name. The bundle path is the only
         // other thing on the row and is the one thing that may not be stored,
         // and a bundle identifier would mean reading an `Info.plist` for every

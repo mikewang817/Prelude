@@ -841,6 +841,8 @@ pub fn gather() -> Vec<Item> {
     items.extend(timed("clips", crate::sources::user::clips));
     let skills = timed("skills", || crate::sources::agents::skills_with(&sessions));
     items.extend(skills.iter().cloned());
+    let mcps = timed("mcp", crate::sources::mcp::servers);
+    items.extend(mcps.iter().cloned());
 
     // Questions agents are blocked on. A directory read of a handful of small
     // files, and the most urgent thing the launcher can show.
@@ -854,7 +856,7 @@ pub fn gather() -> Vec<Item> {
     items.extend(timed("apps", crate::sources::machine::apps));
     items.extend(timed("system", crate::sources::machine::system));
     items.extend(timed("configs", crate::sources::agents::configs));
-    items.extend(timed("summary", || crate::sources::agents::summary(&skills, &sessions, &runs)));
+    items.extend(timed("summary", || crate::sources::agents::summary(&skills, &mcps, &sessions, &runs)));
     // Prelude's own preferences. A handful of files under two kilobytes and
     // two `stat`s; `root_items` does not admit the kind, so they are reachable
     // through `set:` and nowhere else.
@@ -896,13 +898,13 @@ pub fn gather() -> Vec<Item> {
 /// disguise.
 pub fn gather_agents() -> Vec<Item> {
     let sessions = read_cached("sessions");
-    let mcp = read_cached("mcp");
+    let mcp = crate::sources::mcp::servers();
     let runs = crate::sources::running::live_with_sessions(&sessions);
     let sessions = crate::sources::running::annotate_sessions(sessions, &runs);
     write_cached_if_changed("sessions-linked", &sessions);
     let skills = crate::sources::agents::skills_with(&sessions);
     let mut items = crate::bus::items();
-    items.extend(crate::sources::agents::summary(&skills, &sessions, &runs));
+    items.extend(crate::sources::agents::summary(&skills, &mcp, &sessions, &runs));
     items.extend(runs);
     items.extend(skills);
     items.extend(mcp);

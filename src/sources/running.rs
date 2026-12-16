@@ -759,12 +759,36 @@ fn cwd_of_agents() -> std::collections::HashMap<String, String> {
         match line.as_bytes().first() {
             Some(b'p') => pid = line[1..].to_string(),
             Some(b'n') if !pid.is_empty() => {
-                map.insert(std::mem::take(&mut pid), line[1..].to_string());
+                map.insert(std::mem::take(&mut pid), unescape_lsof_path(&line[1..]));
             }
             _ => {}
         }
     }
     map
+}
+
+/// Decode `lsof -Fn` `\xHH` hex escapes back into clean UTF-8 (e.g. CJK folder names).
+fn unescape_lsof_path(raw: &str) -> String {
+    if !raw.contains("\\x") {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 3 < bytes.len() && bytes[i] == b'\\' && bytes[i + 1] == b'x' {
+            if let Ok(s) = std::str::from_utf8(&bytes[i + 2..i + 4]) {
+                if let Ok(b) = u8::from_str_radix(s, 16) {
+                    out.push(b);
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
 }
 
 fn canonical_session_id(session: &Item) -> String {

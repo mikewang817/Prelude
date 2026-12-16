@@ -278,6 +278,7 @@ pub fn by_kind(item: &Item) -> Default_ {
         // costs nothing when you do not.
         Agent => Insert,
         Config => Act(Verb::Open),
+        Mcp => Act(Verb::Open),
 
         // A setting's row already states its value, so Enter is the change
         // rather than another look at it.
@@ -327,7 +328,7 @@ pub fn on_secondary(item: &Item, surface: Surface) -> Option<Default_> {
         // Primary kills or acts; the secondary shows you what you would hit.
         Port | Proc => Act(Verb::Inspect),
         // Primary does something to the object, so the secondary yields text.
-        File | Find | Config => InsertText(Text::AbsolutePath),
+        File | Find | Config | Mcp => InsertText(Text::AbsolutePath),
         App | Skill => InsertText(Text::Name),
         Link => InsertText(Text::Name),
         // These were text-vs-clipboard opposites on the prompt surface.
@@ -464,6 +465,9 @@ fn name(item: &Item, d: Default_, surface: Surface) -> &'static str {
     }
     if d == Default_::InsertText(Text::Name) && item.kind == Kind::Link {
         return if surface == Surface::Clipboard { "Copy URL" } else { "Insert URL" };
+    }
+    if d == Default_::Act(Verb::Open) && item.kind == Kind::Mcp {
+        return "Open config";
     }
     if d == Default_::Act(Verb::Open)
         && (item.kind == Kind::Dir || item.get("index_kind") == "folder")

@@ -26,6 +26,7 @@ mod global;
 mod init;
 mod item;
 mod link;
+mod mcp_server;
 mod minitoml;
 mod openwith;
 mod panel;
@@ -41,6 +42,7 @@ mod secrets;
 mod server;
 mod settings;
 mod sources;
+mod stats;
 mod translate_build;
 mod tty;
 mod ui;
@@ -193,6 +195,8 @@ fn main() -> ExitCode {
         ["drain"] => bus::drain(),
 
         ["agents", rest @ ..] => json_dump(cache::gather_agents(), rest.contains(&"--json")),
+        ["mcp", rest @ ..] => mcp_server::dispatch(rest),
+        ["stats", rest @ ..] => stats::cli(rest),
         ["sessions", rest @ ..] => {
             let sessions = sources::sessions::all();
             let runs = sources::running::live_with_sessions(&sessions);

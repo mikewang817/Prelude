@@ -332,6 +332,8 @@ struct Request {
     #[serde(default)]
     q: String,
     #[serde(default)]
+    tab: Option<String>,
+    #[serde(default)]
     limit: Option<usize>,
     #[serde(default)]
     item: Option<Item>,
@@ -350,6 +352,14 @@ pub struct WireRow {
     pub badge: String,
     pub color: String,
     pub detail: String,
+    pub meta: String,
+    pub is_path: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_dot: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swatch: Option<String>,
     pub primary_label: String,
     pub can_reveal: bool,
     pub can_terminal: bool,
@@ -405,12 +415,26 @@ fn image_path_of(it: &Item) -> Option<String> {
     .then(|| path.to_string())
 }
 
-fn row_detail(item: &Item) -> String {
+/// Build clean, human-readable `(detail, meta, is_path, status_dot)` for the
+/// native UI so prose is never buried under repetitive metadata soup and only
+/// real filesystem paths use middle-truncation.
+fn row_presentation(item: &Item) -> (String, String, bool, Option<String>) {
     let filesystem = matches!(item.kind, Kind::File | Kind::Find | Kind::Dir)
         && !item.get("path").is_empty()
         && !item.is_quicklink();
     if filesystem {
-        let parent = Path::new(item.get("path"))
+        let path = item.get("path");
+        let content_hit = item.get("content_hit");
+        if !content_hit.is_empty() {
+            let parent = Path::new(path)
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            return (content_hit.to_string(), parent, false, None);
+        }
+        let parent = Path::new(path)
             .parent()
             .map(|p| crate::paths::tilde(&p.to_string_lossy()))
             .filter(|p| !p.is_empty())
@@ -421,31 +445,303 @@ fn row_detail(item: &Item) -> String {
             .filter(|t| !t.is_empty())
             .map(|t| format!("#{t}"))
             .collect();
-        if tags.is_empty() {
+        let detail = if tags.is_empty() {
             parent
         } else {
             format!("{parent} · {}", tags.join(" "))
+        };
+        let is_folder = item.kind == Kind::Dir || item.get("index_kind") == "folder";
+        let meta = if is_folder {
+            "folder".to_string()
+        } else {
+            Path::new(path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default()
+        };
+        return (detail, meta, true, None);
+    }
+
+    match item.kind {
+        Kind::Skill => {
+            let raw_desc = item.get("desc");
+            let desc = if !raw_desc.is_empty() {
+                crate::width::flatten(raw_desc)
+            } else {
+                item.fields
+                    .get(2)
+                    .map(|s| crate::width::flatten(s))
+                    .unwrap_or_default()
+            };
+            let (detail, is_path) = if !desc.is_empty() {
+                (desc, false)
+            } else {
+                let p = if !item.get("file").is_empty() {
+                    crate::paths::tilde(item.get("file"))
+                } else {
+                    crate::paths::tilde(item.get("dir"))
+                };
+                (p, true)
+            };
+            let agent_str = if !item.get("agent").is_empty() {
+                item.get("agent")
+            } else {
+                item.fields.first().map(String::as_str).unwrap_or("")
+            };
+            let owners: Vec<&str> = agent_str
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let owner_tag = if owners.contains(&"shared") {
+                "shared".to_string()
+            } else if owners.len() > 1 {
+                format!("{} +{}", owners[0], owners.len() - 1)
+            } else {
+                owners.first().copied().unwrap_or("").to_string()
+            };
+            let mut meta_parts = Vec::new();
+            if item.get("favorite") == "true" {
+                meta_parts.push("★".to_string());
+            }
+            if !owner_tag.is_empty() {
+                meta_parts.push(owner_tag);
+            }
+            // Show usage count ONLY when actually used (eliminate "never used" noise).
+            if let Some(used_field) = item.fields.get(1) {
+                if let Some(rest) = used_field.strip_prefix("used ") {
+                    if let Some(count) = rest.split_whitespace().next() {
+                        meta_parts.push(count.to_string());
+                    }
+                }
+            }
+            let dot = if item.get("integrity") == "divergent" {
+                meta_parts.push("drift".to_string());
+                Some("amber".to_string())
+            } else {
+                None
+            };
+            (detail, meta_parts.join(" · "), is_path, dot)
         }
-    } else if item.kind == Kind::Setting {
-        item.fields.get(1).cloned().unwrap_or_default()
-    } else if item.fields.is_empty() {
-        item.subtitle.clone()
-    } else {
-        item.fields
-            .iter()
-            .map(|f| crate::width::flatten(f))
-            .filter(|f| !f.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ")
+        Kind::Mcp => {
+            let target = crate::width::flatten(item.get("target"));
+            let (detail, is_path) = if !target.is_empty() {
+                (target, false)
+            } else {
+                (crate::paths::tilde(item.get("path")), true)
+            };
+            let agents: Vec<&str> = item
+                .get("agent")
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let owner = if agents.len() > 1 {
+                format!("{} +{}", agents[0], agents.len() - 1)
+            } else {
+                let first = agents.first().copied().unwrap_or("");
+                let scope = item.get("scope");
+                if !scope.is_empty() && scope != "global" {
+                    format!("{first} ({scope})")
+                } else {
+                    first.to_string()
+                }
+            };
+            let enabled = item.get("enabled") != "false";
+            let transport = item.get("transport");
+            let mut meta_parts = Vec::new();
+            if item.get("favorite") == "true" {
+                meta_parts.push("★".to_string());
+            }
+            if !owner.is_empty() {
+                meta_parts.push(owner);
+            }
+            if !enabled {
+                meta_parts.push("disabled".to_string());
+            } else if !transport.is_empty() {
+                meta_parts.push(transport.to_string());
+            }
+            let dot = Some(if enabled { "green" } else { "red" }.to_string());
+            (detail, meta_parts.join(" · "), is_path, dot)
+        }
+        Kind::Agent => {
+            let sk = item.get("skill_count").parse::<usize>().unwrap_or(0);
+            let mc = item.get("mcp_count").parse::<usize>().unwrap_or(0);
+            let se = item.get("session_count").parse::<usize>().unwrap_or(0);
+            let runs = item.get("run_count").parse::<usize>().unwrap_or(0);
+            let waiting = item.get("waiting_count").parse::<usize>().unwrap_or(0);
+
+            let mut parts = Vec::new();
+            if sk > 0 {
+                parts.push(format!("{sk} {}", if sk == 1 { "skill" } else { "skills" }));
+            }
+            if mc > 0 {
+                parts.push(format!("{mc} mcp"));
+            }
+            if se > 0 {
+                parts.push(format!("{se} {}", if se == 1 { "session" } else { "sessions" }));
+            }
+            let detail = if !parts.is_empty() {
+                parts.join(" · ")
+            } else if !item.get("executable").is_empty() {
+                crate::paths::tilde(item.get("executable"))
+            } else {
+                "installed".to_string()
+            };
+            let (meta, dot) = if waiting > 0 {
+                (format!("{waiting} waiting"), Some("amber".to_string()))
+            } else if runs > 0 {
+                (format!("{runs} running"), Some("green".to_string()))
+            } else if !item.get("latest_session_at").is_empty() {
+                let ts = item.get("latest_session_at").parse::<f64>().unwrap_or(0.0);
+                let ago = crate::sources::user::ago(ts);
+                (if ago.is_empty() { "ready".to_string() } else { ago }, None)
+            } else {
+                ("ready".to_string(), None)
+            };
+            (detail, meta, false, dot)
+        }
+        Kind::Run => {
+            let project = item.get("project");
+            let subject = crate::width::flatten(item.get("subject"));
+            let detail = match (project.is_empty(), subject.is_empty()) {
+                (false, false) => format!("{project} · {subject}"),
+                (false, true) => project.to_string(),
+                (true, false) => subject,
+                (true, true) => crate::paths::tilde(item.get("cwd")),
+            };
+            let state = item.get("state");
+            let agent = item.get("agent");
+            let meta = if !agent.is_empty() && !state.is_empty() {
+                format!("{agent} · {state}")
+            } else {
+                state.to_string()
+            };
+            let dot = match state {
+                "working" => Some("green".to_string()),
+                "waiting" => Some("amber".to_string()),
+                "dead" => Some("red".to_string()),
+                _ => None,
+            };
+            (detail, meta, false, dot)
+        }
+        Kind::Session => {
+            let cwd = item.get("cwd");
+            let proj = Path::new(cwd)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| crate::paths::tilde(cwd));
+            let detail = if !proj.is_empty() {
+                proj
+            } else {
+                crate::width::flatten(item.get("opening"))
+            };
+            let agent = item.get("agent");
+            let age = item.fields.get(2).cloned().unwrap_or_default();
+            let mut meta_parts = Vec::new();
+            if item.get("pinned") == "true" {
+                meta_parts.push("★".to_string());
+            }
+            if !agent.is_empty() {
+                meta_parts.push(agent.to_string());
+            }
+            if !item.get("active_run").is_empty() {
+                meta_parts.push("live".to_string());
+            } else if !age.is_empty() {
+                meta_parts.push(age);
+            }
+            let dot = (!item.get("active_run").is_empty()).then(|| "green".to_string());
+            (detail, meta_parts.join(" · "), false, dot)
+        }
+        Kind::Msg => {
+            let detail = crate::width::flatten(item.get("text"));
+            let meta = item.get("agent").to_string();
+            (detail, meta, false, Some("red".to_string()))
+        }
+        Kind::Config => {
+            let path = crate::paths::tilde(item.get("path"));
+            let meta = item.get("agent").to_string();
+            (path, meta, true, None)
+        }
+        Kind::Setting => {
+            let desc = item.fields.get(1).cloned().unwrap_or_default();
+            let val = item.fields.first().cloned().unwrap_or_default();
+            (desc, val, false, None)
+        }
+        Kind::Search => {
+            let desc = if !item.get("desc").is_empty() {
+                item.get("desc").to_string()
+            } else {
+                item.fields.get(1).cloned().unwrap_or_else(|| item.subtitle.clone())
+            };
+            let comp = item.get("completion").to_string();
+            (desc, comp, false, None)
+        }
+        Kind::Clip => {
+            let age = item.fields.last().cloned().unwrap_or_default();
+            let kind_lbl = match item.get("clip_kind") {
+                "image" => "image",
+                "files" => "files",
+                _ => "",
+            };
+            let detail = if item.fields.len() > 1 {
+                crate::width::flatten(&item.fields[0])
+            } else {
+                crate::width::flatten(&item.subtitle)
+            };
+            let meta = match (kind_lbl.is_empty(), age.is_empty()) {
+                (false, false) => format!("{kind_lbl} · {age}"),
+                (false, true) => kind_lbl.to_string(),
+                (true, false) => age,
+                (true, true) => String::new(),
+            };
+            (detail, meta, false, None)
+        }
+        Kind::Calc => {
+            let detail = if !item.subtitle.is_empty() {
+                item.subtitle.clone()
+            } else {
+                item.fields.join(" · ")
+            };
+            let meta = if !item.get("swatch").is_empty() {
+                "color".to_string()
+            } else if item.get("stats") == "true" {
+                "stats".to_string()
+            } else {
+                "calc".to_string()
+            };
+            (detail, meta, false, None)
+        }
+        _ => {
+            let detail = if item.fields.is_empty() {
+                crate::width::flatten(&item.subtitle)
+            } else {
+                item.fields
+                    .iter()
+                    .map(|f| crate::width::flatten(f))
+                    .filter(|f| !f.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            };
+            let dot = (item.get("update") == "available").then(|| "amber".to_string());
+            (detail, String::new(), false, dot)
+        }
     }
 }
 
 fn wire_row(item: Item) -> WireRow {
+    wire_row_in(item, None)
+}
+
+fn wire_row_in(item: Item, section: Option<&str>) -> WireRow {
     let (ansi, label) = item.style();
     let filesystem = matches!(item.kind, Kind::File | Kind::Find | Kind::Dir)
         && !item.get("path").is_empty()
         && !item.is_quicklink();
-    let title = if filesystem {
+    let title = if filesystem && item.get("content_hit").is_empty() {
         Path::new(item.get("path"))
             .file_name()
             .and_then(|n| n.to_str())
@@ -477,7 +773,8 @@ fn wire_row(item: Item) -> WireRow {
         (None, None, None, None)
     };
     let image_path = image_path_of(&item);
-    let detail = row_detail(&item);
+    let (detail, meta, is_path, status_dot) = row_presentation(&item);
+    let swatch = (!item.get("swatch").is_empty()).then(|| item.get("swatch").to_string());
     let kind = format!("{:?}", item.kind).to_ascii_lowercase();
 
     WireRow {
@@ -486,6 +783,11 @@ fn wire_row(item: Item) -> WireRow {
         badge: label.to_string(),
         color: color_name(ansi).to_string(),
         detail,
+        meta,
+        is_path,
+        section: section.map(str::to_string),
+        status_dot,
+        swatch,
         primary_label,
         can_reveal,
         can_terminal,
@@ -528,6 +830,9 @@ fn match_root_in_memory(state: &HotState, q: &str, limit: usize) -> Vec<Item> {
             3_500
         } else if compact.len() >= 2 && is_subsequence(title, &compact) {
             2_500
+        } else if words.len() == 1 && words[0].len() >= 4 && typo_matches_title(title, &words[0]) {
+            // Typo-tolerant fallback (Raycast v2.8): edit distance <= 1 (`cluade` -> `claude`).
+            1_800
         } else {
             continue;
         };
@@ -547,81 +852,482 @@ fn is_subsequence(hay: &str, needle: &str) -> bool {
     needle.chars().all(|w| chars.by_ref().any(|c| c == w))
 }
 
+/// Damerau–Levenshtein distance <= 1 against any whitespace/punctuation token in `title`.
+/// Handles single-char typos, transpositions (`cluade` -> `claude`), insertions, or deletions.
+fn typo_matches_title(title: &str, needle: &str) -> bool {
+    if !needle.is_ascii() || !title.is_ascii() {
+        return false;
+    }
+    let nb = needle.as_bytes();
+    title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| {
+            let tb = tok.as_bytes();
+            let prefix = if tb.len() > nb.len() + 1 {
+                &tb[..nb.len().min(tb.len())]
+            } else {
+                tb
+            };
+            edit_distance_at_most_one(prefix, nb)
+        })
+}
+
+fn edit_distance_at_most_one(a: &[u8], b: &[u8]) -> bool {
+    let (la, lb) = (a.len(), b.len());
+    if la.abs_diff(lb) > 1 {
+        return false;
+    }
+    if la == lb {
+        let mut diffs = [0usize; 2];
+        let mut n = 0;
+        for i in 0..la {
+            if a[i] != b[i] {
+                if n == 2 {
+                    return false;
+                }
+                diffs[n] = i;
+                n += 1;
+            }
+        }
+        return match n {
+            0 | 1 => true,
+            2 => diffs[1] == diffs[0] + 1 && a[diffs[0]] == b[diffs[1]] && a[diffs[1]] == b[diffs[0]],
+            _ => false,
+        };
+    }
+    let (short, long) = if la < lb { (a, b) } else { (b, a) };
+    let (mut i, mut j, mut skipped) = (0, 0, false);
+    while i < short.len() && j < long.len() {
+        if short[i] == long[j] {
+            i += 1;
+            j += 1;
+        } else if !skipped {
+            skipped = true;
+            j += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Curated, uncluttered Home dashboard for the native panel: surfaces what
+/// matters right now (Attention, Running, Recent Sessions, Agents, Top Skills,
+/// MCP Servers) instead of dumping a wall of unused skills.
+fn curated_home_rows(state: &HotState, limit: usize) -> Vec<WireRow> {
+    let mut out: Vec<WireRow> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push_group = |section: &str, items: Vec<Item>| {
+        for it in items {
+            if out.len() >= limit {
+                break;
+            }
+            if seen.insert((it.kind, it.cmd.clone())) {
+                out.push(wire_row_in(it, Some(section)));
+            }
+        }
+    };
+
+    // 1. Attention: blocked agent questions + available update
+    let attention: Vec<Item> = state
+        .items
+        .iter()
+        .filter(|it| it.kind == Kind::Msg || it.get("update") == "available")
+        .cloned()
+        .collect();
+    push_group("Attention", attention);
+
+    // 2. Running live agents
+    let running: Vec<Item> = state
+        .items
+        .iter()
+        .filter(|it| it.kind == Kind::Run)
+        .take(4)
+        .cloned()
+        .collect();
+    push_group("Running", running);
+
+    // 3. Recent Sessions (top 4)
+    let sessions: Vec<Item> = state
+        .items
+        .iter()
+        .filter(|it| it.kind == Kind::Session && crate::archive::visible(it))
+        .take(4)
+        .cloned()
+        .collect();
+    push_group("Recent Sessions", sessions);
+
+    // 4. Active Agents (top 4)
+    let agents: Vec<Item> = state
+        .items
+        .iter()
+        .filter(|it| it.kind == Kind::Agent)
+        .take(4)
+        .cloned()
+        .collect();
+    push_group("Agents", agents);
+
+    // 5. Top Skills (top 4 — favorites & most-used first)
+    let skills: Vec<Item> = state
+        .items
+        .iter()
+        .filter(|it| it.kind == Kind::Skill && crate::archive::visible(it))
+        .take(4)
+        .cloned()
+        .collect();
+    push_group("Top Skills", skills);
+
+    // 6. MCP Servers (top 3)
+    let mcps: Vec<Item> = state
+        .items
+        .iter()
+        .filter(|it| it.kind == Kind::Mcp)
+        .take(3)
+        .cloned()
+        .collect();
+    push_group("MCP Servers", mcps);
+
+    if out.is_empty() {
+        return state
+            .home
+            .iter()
+            .take(limit)
+            .cloned()
+            .map(wire_row)
+            .collect();
+    }
+    out
+}
+
+/// Curated grouped view for the dedicated `Agents` tab.
+fn agents_tab_rows(state: &HotState, term: &str, limit: usize) -> Vec<WireRow> {
+    let mut out: Vec<WireRow> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push_group = |section: &str, items: Vec<Item>| {
+        for it in items {
+            if out.len() >= limit {
+                break;
+            }
+            if seen.insert((it.kind, it.cmd.clone())) {
+                out.push(wire_row_in(it, Some(section)));
+            }
+        }
+    };
+    let needle = term.trim().to_lowercase();
+    let matches = |it: &Item| {
+        if needle.is_empty() {
+            return true;
+        }
+        format!("{} {} {} {}", it.title, it.subtitle, it.fields.join(" "), it.cmd)
+            .to_lowercase()
+            .contains(&needle)
+    };
+
+    push_group(
+        "Attention",
+        state
+            .items
+            .iter()
+            .filter(|it| it.kind == Kind::Msg && matches(it))
+            .cloned()
+            .collect(),
+    );
+    push_group(
+        "Running",
+        state
+            .items
+            .iter()
+            .filter(|it| it.kind == Kind::Run && matches(it))
+            .cloned()
+            .collect(),
+    );
+    push_group(
+        "Installed Agents",
+        state
+            .items
+            .iter()
+            .filter(|it| it.kind == Kind::Agent && matches(it))
+            .cloned()
+            .collect(),
+    );
+    push_group(
+        "Agent Configs",
+        state
+            .items
+            .iter()
+            .filter(|it| it.kind == Kind::Config && matches(it))
+            .take(16)
+            .cloned()
+            .collect(),
+    );
+    out
+}
+
+/// Build the 4 glanceable Home Widgets (inspired by Raycast v2.16 Widgets)
+/// directly from hot RAM state in microseconds.
+fn home_widgets(state: &HotState) -> Value {
+    let running: Vec<&Item> = state.items.iter().filter(|it| it.kind == Kind::Run).collect();
+    let agents_count = state.items.iter().filter(|it| it.kind == Kind::Agent).count();
+    let waiting = running.iter().filter(|it| it.get("state") == "waiting").count();
+    let running_names: Vec<&str> = {
+        let mut names = Vec::new();
+        for r in &running {
+            let a = r.get("agent");
+            if !a.is_empty() && !names.contains(&a) {
+                names.push(a);
+            }
+        }
+        names
+    };
+
+    let (agent_val, agent_sub, agent_dot) = if waiting > 0 {
+        (
+            format!("{} Live · {} Waiting", running.len(), waiting),
+            running_names.join(", "),
+            "amber",
+        )
+    } else if !running.is_empty() {
+        (
+            format!("{} Running", running.len()),
+            running_names.join(", "),
+            "green",
+        )
+    } else {
+        (
+            format!("{agents_count} Agents"),
+            "All quiet · ready".to_string(),
+            "gray",
+        )
+    };
+
+    let sessions: Vec<&Item> = state
+        .items
+        .iter()
+        .filter(|it| it.kind == Kind::Session && crate::archive::visible(it))
+        .collect();
+    let session_sub = sessions
+        .first()
+        .map(|s| {
+            let proj = Path::new(s.get("cwd"))
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(s.get("agent"));
+            let age = s.fields.get(2).map(String::as_str).unwrap_or("");
+            if age.is_empty() {
+                proj.to_string()
+            } else {
+                format!("{proj} · {age}")
+            }
+        })
+        .unwrap_or_else(|| "No recent sessions".to_string());
+
+    let skills_count = state
+        .items
+        .iter()
+        .filter(|it| it.kind == Kind::Skill && crate::archive::visible(it))
+        .count();
+    let mcp_count = state.items.iter().filter(|it| it.kind == Kind::Mcp).count();
+
+    let clips: Vec<&Item> = state.items.iter().filter(|it| it.kind == Kind::Clip).collect();
+    let (clip_val, clip_sub) = match clips.first() {
+        Some(c) => {
+            let preview = crate::width::dtrunc(&crate::width::flatten(&c.title), 26);
+            let age = c.fields.last().cloned().unwrap_or_else(|| format!("{} saved", clips.len()));
+            (preview, age)
+        }
+        None => ("Empty".to_string(), "Clipboard ready".to_string()),
+    };
+
+    json!([
+        {
+            "id": "agents",
+            "tab": "agents",
+            "title": "AGENTS",
+            "value": agent_val,
+            "sub": agent_sub,
+            "dot": agent_dot,
+            "icon": "cpu"
+        },
+        {
+            "id": "sessions",
+            "tab": "sessions",
+            "title": "SESSIONS",
+            "value": format!("{} Saved", sessions.len()),
+            "sub": session_sub,
+            "dot": "blue",
+            "icon": "bubble.left.and.bubble.right"
+        },
+        {
+            "id": "capabilities",
+            "tab": "mcp",
+            "title": "CAPABILITIES",
+            "value": format!("{skills_count} Skills · {mcp_count} MCP"),
+            "sub": "Cross-agent toolkit",
+            "dot": "purple",
+            "icon": "puzzlepiece.extension"
+        },
+        {
+            "id": "clipboard",
+            "tab": "clipboard",
+            "title": "CLIPBOARD",
+            "value": clip_val,
+            "sub": clip_sub,
+            "dot": "teal",
+            "icon": "doc.on.clipboard"
+        }
+    ])
+}
+
 /// Answer a search query completely from RAM.
-fn handle_query(state: &HotState, q: &str, limit: usize) -> Value {
+fn handle_query(state: &HotState, q: &str, tab: Option<&str>, limit: usize) -> Value {
     let started = Instant::now();
     let trimmed = q.trim();
     let scope_hit = crate::compute::scope_query(trimmed);
+    let active_tab = tab.unwrap_or("home");
     let is_settings = scope_hit.is_some_and(|(s, _)| s == crate::compute::Scope::Settings);
-    let is_clipboard = scope_hit.is_some_and(|(s, _)| s == crate::compute::Scope::Clipboard);
-    let hint = if trimmed.is_empty() {
-        crate::ui::hints()
-    } else {
-        ""
-    };
+    let is_clipboard = scope_hit.is_some_and(|(s, _)| s == crate::compute::Scope::Clipboard)
+        || (scope_hit.is_none() && active_tab == "clipboard");
 
-    let mut rows: Vec<Item> = if trimmed.is_empty() {
-        state.home.iter().take(limit).cloned().collect()
-    } else if let Some((scope, term)) = scope_hit {
-        match scope {
-            crate::compute::Scope::Files => state
-                .fileindex
-                .search(term, None, limit, &state.frecency),
-            crate::compute::Scope::Directories => state.fileindex.search(
-                term,
-                Some(crate::compute::IndexedKind::Folder),
-                limit,
-                &state.frecency,
-            ),
-            _ => crate::compute::scoped_rows(scope, term, &state.items)
+    let counts = json!({
+        "running": state.items.iter().filter(|it| it.kind == Kind::Run).count(),
+        "agents": state.items.iter().filter(|it| it.kind == Kind::Agent).count(),
+        "skills": state.items.iter().filter(|it| it.kind == Kind::Skill && crate::archive::visible(it)).count(),
+        "mcp": state.items.iter().filter(|it| it.kind == Kind::Mcp).count(),
+        "sessions": state.items.iter().filter(|it| it.kind == Kind::Session && crate::archive::visible(it)).count(),
+    });
+
+    // Dedicated tab mode when no explicit scope prefix is typed:
+    let wire: Vec<WireRow> = if scope_hit.is_none() && active_tab != "home" {
+        match active_tab {
+            "agents" => agents_tab_rows(state, trimmed, limit),
+            "skills" => crate::compute::scoped_rows(crate::compute::Scope::Skills, trimmed, &state.items)
                 .into_iter()
                 .take(limit)
+                .map(wire_row)
                 .collect(),
+            "mcp" => crate::compute::scoped_rows(crate::compute::Scope::Mcp, trimmed, &state.items)
+                .into_iter()
+                .take(limit)
+                .map(wire_row)
+                .collect(),
+            "sessions" => crate::compute::scoped_rows(crate::compute::Scope::Sessions, trimmed, &state.items)
+                .into_iter()
+                .take(limit)
+                .map(wire_row)
+                .collect(),
+            "files" => {
+                if trimmed.is_empty() {
+                    state
+                        .items
+                        .iter()
+                        .filter(|it| matches!(it.kind, Kind::Dir | Kind::File))
+                        .take(limit)
+                        .cloned()
+                        .map(wire_row)
+                        .collect()
+                } else if let Some(content_q) = trimmed.strip_prefix("in:") {
+                    crate::compute::search_file_contents(content_q, limit)
+                        .into_iter()
+                        .map(wire_row)
+                        .collect()
+                } else {
+                    state
+                        .fileindex
+                        .search(trimmed, None, limit, &state.frecency)
+                        .into_iter()
+                        .map(wire_row)
+                        .collect()
+                }
+            }
+            "clipboard" => crate::compute::scoped_rows(crate::compute::Scope::Clipboard, trimmed, &state.items)
+                .into_iter()
+                .take(limit)
+                .map(wire_row)
+                .collect(),
+            _ => curated_home_rows(state, limit),
         }
-    } else if crate::compute::is_special(trimmed) {
-        let mut special_rows = crate::compute::dynamic_rows_with(trimmed, &state.items);
-        if crate::compute::exact_scope_command(trimmed).is_some() {
-            special_rows.extend(crate::compute::root_application_rows(trimmed, &state.apps));
+    } else if trimmed.is_empty() {
+        curated_home_rows(state, limit)
+    } else {
+        let mut rows: Vec<Item> = if let Some((scope, term)) = scope_hit {
+            match scope {
+                crate::compute::Scope::Files => {
+                    if let Some(content_q) = term.strip_prefix("in:") {
+                        crate::compute::search_file_contents(content_q, limit)
+                    } else {
+                        state
+                            .fileindex
+                            .search(term, None, limit, &state.frecency)
+                    }
+                }
+                crate::compute::Scope::Content => {
+                    crate::compute::search_file_contents(term, limit)
+                }
+                crate::compute::Scope::Directories => state.fileindex.search(
+                    term,
+                    Some(crate::compute::IndexedKind::Folder),
+                    limit,
+                    &state.frecency,
+                ),
+                _ => crate::compute::scoped_rows(scope, term, &state.items)
+                    .into_iter()
+                    .take(limit)
+                    .collect(),
+            }
+        } else if crate::compute::is_special(trimmed) {
+            let mut special_rows = crate::compute::dynamic_rows_with(trimmed, &state.items);
+            if crate::compute::exact_scope_command(trimmed).is_some() {
+                special_rows.extend(crate::compute::root_application_rows(trimmed, &state.apps));
+                if trimmed.chars().count() >= 2 && !trimmed.starts_with("tag:") {
+                    special_rows.extend(state.fileindex.search(
+                        trimmed,
+                        None,
+                        crate::compute::ROOT_FILE_RESULT_LIMIT,
+                        &state.frecency,
+                    ));
+                }
+            }
+            special_rows.extend(crate::compute::fallback_rows(trimmed));
+            special_rows.into_iter().take(limit).collect()
+        } else {
+            let mut out = crate::compute::dynamic_rows_with(trimmed, &state.items);
+            out.extend(match_root_in_memory(state, trimmed, limit));
+            out.extend(crate::compute::root_application_rows(trimmed, &state.apps));
             if trimmed.chars().count() >= 2 && !trimmed.starts_with("tag:") {
-                special_rows.extend(state.fileindex.search(
+                out.extend(state.fileindex.search(
                     trimmed,
                     None,
                     crate::compute::ROOT_FILE_RESULT_LIMIT,
                     &state.frecency,
                 ));
             }
-        }
-        special_rows.extend(crate::compute::fallback_rows(trimmed));
-        special_rows.into_iter().take(limit).collect()
-    } else {
-        let mut out = crate::compute::dynamic_rows_with(trimmed, &state.items);
-        out.extend(match_root_in_memory(state, trimmed, limit));
-        out.extend(crate::compute::root_application_rows(trimmed, &state.apps));
-        if trimmed.chars().count() >= 2 && !trimmed.starts_with("tag:") {
-            out.extend(state.fileindex.search(
-                trimmed,
-                None,
-                crate::compute::ROOT_FILE_RESULT_LIMIT,
-                &state.frecency,
-            ));
-        }
-        out.extend(crate::compute::fallback_rows(trimmed));
-        out.truncate(limit);
-        out
+            out.extend(crate::compute::fallback_rows(trimmed));
+            out.truncate(limit);
+            out
+        };
+
+        // Deduplicate on (kind, cmd) while preserving order.
+        let mut seen = std::collections::HashSet::with_capacity(rows.len());
+        rows.retain(|it| seen.insert((it.kind, it.cmd.clone())));
+        rows.into_iter().map(wire_row).collect()
     };
 
-    // Deduplicate on (kind, cmd) while preserving order.
-    let mut seen = std::collections::HashSet::with_capacity(rows.len());
-    rows.retain(|it| seen.insert((it.kind, it.cmd.clone())));
-
-    let wire: Vec<WireRow> = rows.into_iter().map(wire_row).collect();
+    let widgets = if trimmed.is_empty() && active_tab == "home" {
+        home_widgets(state)
+    } else {
+        json!([])
+    };
     let elapsed_us = started.elapsed().as_micros() as u64;
     json!({
         "ok": true,
         "q": q,
-        "hint": hint,
+        "tab": active_tab,
+        "hint": "",
         "is_settings": is_settings,
         "is_clipboard": is_clipboard,
+        "counts": counts,
+        "widgets": widgets,
         "elapsed_us": elapsed_us,
         "rows": wire,
     })
@@ -1002,21 +1708,107 @@ fn exec_named_action(
             refresh_now(state, gen_counter);
             json!({"ok": rc == 0, "close": false, "reload": true, "message": format!("answered “{reply}”")})
         }
-        "fav-add" | "fav-remove" => {
-            let res = crate::favorites::set(item, id == "fav-add");
+        "fav-add" | "fav-remove" | "favorite" | "unfavorite" => {
+            let add = matches!(id, "fav-add" | "favorite");
+            let res = crate::favorites::set(item, add);
             refresh_now(state, gen_counter);
             match res {
                 Ok(_) => json!({"ok": true, "close": false, "reload": true}),
                 Err(e) => json!({"ok": false, "error": e}),
             }
         }
-        "skill-archive" | "skill-unarchive" => {
-            let res = crate::archive::set(item, id == "skill-archive");
+        "skill-archive" | "skill-unarchive" | "capability-archive" | "capability-unarchive" => {
+            let arch = matches!(id, "skill-archive" | "capability-archive");
+            let res = crate::archive::set(item, arch);
             refresh_now(state, gen_counter);
             match res {
                 Ok(_) => json!({"ok": true, "close": false, "reload": true}),
                 Err(e) => json!({"ok": false, "error": e}),
             }
+        }
+        "skillcmd" => {
+            crate::frecency::bump(&item.cmd);
+            crate::ui::copy(&item.cmd);
+            json!({"ok": true, "close": true, "copied": item.cmd})
+        }
+        "skill-link-shared" => {
+            match crate::sources::mcp::link_skill_to_shared(item.get("dir"), item.get("name")) {
+                Ok(dest) => {
+                    refresh_now(state, gen_counter);
+                    json!({
+                        "ok": true,
+                        "close": false,
+                        "reload": true,
+                        "message": format!("shared at {}", crate::paths::tilde(&dest.to_string_lossy()))
+                    })
+                }
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
+        "open-copies" => {
+            let copies = crate::sources::agents::copy_paths(item);
+            for (_, dir) in &copies {
+                let _ = crate::openwith::open_finder_now(dir);
+            }
+            json!({"ok": true, "close": true})
+        }
+        "mcp-copy-snippet" => {
+            let snippet = crate::sources::mcp::portable_snippet(item);
+            crate::ui::copy(&snippet);
+            json!({"ok": true, "close": true, "copied": snippet})
+        }
+        "mcp-copy-name" => {
+            let name = item.get("name");
+            crate::ui::copy(name);
+            json!({"ok": true, "close": true, "copied": name})
+        }
+        "color-hex" | "color-rgb" | "color-hsl" | "color-oklch" => {
+            let key = match id {
+                "color-hex" => "color_hex",
+                "color-rgb" => "color_rgb",
+                "color-hsl" => "color_hsl",
+                _ => "color_oklch",
+            };
+            let val = item.get(key);
+            crate::ui::copy(val);
+            json!({"ok": true, "close": true, "copied": val})
+        }
+        "mcp-toggle" => {
+            let enable = item.get("enabled") == "false";
+            match crate::sources::mcp::toggle_codex_enabled(item.get("name"), enable) {
+                Ok(msg) => {
+                    refresh_now(state, gen_counter);
+                    json!({"ok": true, "close": false, "reload": true, "message": msg})
+                }
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
+        "agent-start-terminal" => {
+            let agent = item.get("agent");
+            if agent.is_empty() {
+                return json!({"ok": false, "error": "missing agent name"});
+            }
+            crate::frecency::bump(&item.cmd);
+            match crate::global::open_command_in_terminal(agent, None) {
+                Ok(msg) => json!({"ok": true, "close": true, "message": msg}),
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
+        "agent-skills" => {
+            let agent = item.get("agent");
+            json!({"ok": true, "close": false, "complete_query": format!("skill:agent:{agent} ")})
+        }
+        "agent-mcps" => {
+            let agent = item.get("agent");
+            json!({"ok": true, "close": false, "complete_query": format!("mcp:agent:{agent} ")})
+        }
+        "agent-sessions" => {
+            let agent = item.get("agent");
+            json!({"ok": true, "close": false, "complete_query": format!("s:agent:{agent} ")})
+        }
+        "agent-runs" => {
+            let agent = item.get("agent");
+            json!({"ok": true, "close": false, "complete_query": format!("r:{agent} ")})
         }
         "set-panel-restart" => {
             match crate::global::restart_panel() {
@@ -1085,6 +1877,7 @@ fn watch_fingerprint() -> u64 {
     let data = crate::paths::data();
     let cache = crate::paths::cache();
     let config = crate::paths::config();
+    let home = crate::paths::home();
     let watched = [
         data.join("clipboard.jsonl"),
         data.join("bus"),
@@ -1104,6 +1897,12 @@ fn watch_fingerprint() -> u64 {
         cache.join("procs.json"),
         cache.join("dirs.json"),
         cache.join("update.json"),
+        home.join(".claude.json"),
+        home.join(".codex/config.toml"),
+        home.join(".cursor/mcp.json"),
+        home.join(".gemini/settings.json"),
+        home.join(".gemini/antigravity/mcp_config.json"),
+        home.join(".agents/skills"),
     ];
     let mut sum = 0u64;
     for (i, p) in watched.iter().enumerate() {
@@ -1153,7 +1952,7 @@ fn handle_client(
                 "query" => {
                     let limit = req.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, 200);
                     match state.read() {
-                        Ok(guard) => handle_query(&guard, &req.q, limit),
+                        Ok(guard) => handle_query(&guard, &req.q, req.tab.as_deref(), limit),
                         Err(_) => json!({"ok": false, "error": "state unavailable"}),
                     }
                 }
@@ -1477,5 +2276,19 @@ mod tests {
         assert!(row.can_terminal);
         assert!(row.can_copy_path);
         assert!(row.detail.contains("ship safely"));
+        assert!(!row.is_path);
+        assert_eq!(row.meta, "claude · 2×");
+
+        let unused = Item::new("/rex", Kind::Skill)
+            .title("rex")
+            .fields(["shared, claude", "never used", "Manage Rex sessions cleanly"])
+            .put("name", "rex")
+            .put("agent", "shared, claude")
+            .put("desc", "Manage Rex sessions cleanly");
+        let unused_row = wire_row(unused);
+        assert_eq!(unused_row.detail, "Manage Rex sessions cleanly");
+        assert_eq!(unused_row.meta, "shared");
+        assert!(!unused_row.detail.contains("never used"));
+        assert!(!unused_row.meta.contains("never used"));
     }
 }

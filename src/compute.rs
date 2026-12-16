@@ -1776,6 +1776,7 @@ pub enum Scope {
     Running,
     Sessions,
     Files,
+    Content,
     Clipboard,
     History,
     Applications,
@@ -1788,6 +1789,7 @@ pub enum Scope {
     Processes,
     Containers,
     Skills,
+    Mcp,
     Config,
     Settings,
     /// The keywords the person saved. Everything else in this list is a source
@@ -1807,11 +1809,13 @@ struct ScopeDef {
 }
 
 const SCOPES: &[ScopeDef] = &[
-    ScopeDef { scope: Scope::Agent, prefix: "a:", title: "Agent Control Center", desc: "agents, runs, skills and config" },
+    ScopeDef { scope: Scope::Agent, prefix: "a:", title: "Agent Control Center", desc: "agents, runs, skills, MCP and config" },
     ScopeDef { scope: Scope::Running, prefix: "r:", title: "Running Agents", desc: "working and waiting now" },
     ScopeDef { scope: Scope::Sessions, prefix: "s:", title: "Past Conversations", desc: "all agent sessions" },
     ScopeDef { scope: Scope::Skills, prefix: "skill:", title: "Skills", desc: "all installed agent capabilities" },
+    ScopeDef { scope: Scope::Mcp, prefix: "mcp:", title: "MCP Servers", desc: "configured across all agents" },
     ScopeDef { scope: Scope::Files, prefix: "f:", title: "Files & Folders", desc: "current project and indexed roots" },
+    ScopeDef { scope: Scope::Content, prefix: "in:", title: "File Contents", desc: "search text inside documents and code" },
     ScopeDef { scope: Scope::Clipboard, prefix: "c:", title: "Clipboard History", desc: "recent copied text, images and files" },
     ScopeDef { scope: Scope::History, prefix: "h:", title: "Shell History", desc: "recent commands" },
     ScopeDef { scope: Scope::Applications, prefix: "app:", title: "Applications", desc: "installed macOS apps" },
@@ -1909,7 +1913,7 @@ pub fn static_need(q: &str) -> StaticNeed {
     let t = q.trim();
     if let Some((scope, _)) = scope_query(t) {
         return match scope {
-            Scope::Sessions | Scope::Running | Scope::Settings | Scope::Quicklinks => {
+            Scope::Sessions | Scope::Running | Scope::Settings | Scope::Quicklinks | Scope::Content => {
                 StaticNeed::None
             }
             Scope::Files => StaticNeed::Files,
@@ -2131,7 +2135,7 @@ pub fn root_items(items: &[Item]) -> Vec<Item> {
         .filter(|it| {
             (matches!(
                 it.kind,
-                Kind::Msg | Kind::Agent | Kind::Run | Kind::Skill | Kind::Session | Kind::Search
+                Kind::Msg | Kind::Agent | Kind::Run | Kind::Skill | Kind::Mcp | Kind::Session | Kind::Search
             ) && crate::archive::visible(it))
                 || it.is_quicklink()
                 || it.get("update") == "available"
@@ -2482,6 +2486,84 @@ pub fn host_of(url: &str) -> String {
         .to_string()
 }
 
+/// Full-text content search inside local documents and code (`in:<term>` or `f:in:<term>`).
+///
+/// Inspired by Raycast v0.67 File Content Search: bounded, fast (<= 400ms),
+/// skips binaries/noise dirs, and never surfaces credential-like lines.
+pub fn search_file_contents(term: &str, limit: usize) -> Vec<Item> {
+    let q = term.trim();
+    if q.chars().count() < 2 {
+        return vec![Item::new("in:", Kind::Search)
+            .title("Type 2+ characters to search inside files")
+            .sub("searches text documents & code in your project and search folders")
+            .put("mode", "complete-query")
+            .put("completion", "in:")];
+    }
+    let roots: Vec<String> = if let Some(proj) = crate::sources::project::root() {
+        vec![proj.to_string_lossy().into_owned()]
+    } else {
+        index_roots()
+            .into_iter()
+            .filter(|r| std::path::Path::new(r).is_dir())
+            .take(5)
+            .collect()
+    };
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    let Some(rg) = which("rg") else {
+        return Vec::new();
+    };
+    let rg_s = rg.to_string_lossy().into_owned();
+    let mut argv: Vec<&str> = vec![
+        &rg_s,
+        "--no-heading",
+        "--line-number",
+        "--color=never",
+        "--smart-case",
+        "--fixed-strings",
+        "--max-count=1",
+        "--max-filesize=512K",
+        "--max-depth=6",
+        "--glob=!node_modules/**",
+        "--glob=!.git/**",
+        "--glob=!target/**",
+        "--glob=!DerivedData/**",
+        "--glob=!.venv/**",
+        "--",
+        q,
+    ];
+    for r in &roots {
+        argv.push(r.as_str());
+    }
+    let out = run(&argv, Duration::from_millis(450));
+    let mut rows = Vec::new();
+    for line in out.lines() {
+        if rows.len() >= limit {
+            break;
+        }
+        let Some((path, rest)) = line.split_once(':') else { continue };
+        let Some((lineno, snippet)) = rest.split_once(':') else { continue };
+        let snippet = crate::width::flatten(snippet.trim());
+        if crate::secrets::looks_secret(&snippet) {
+            continue;
+        }
+        let name = std::path::Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(path);
+        let title = format!("{name}:{lineno}");
+        rows.push(
+            Item::new(format!("open {}", shq(path)), Kind::Find)
+                .title(title)
+                .sub(crate::width::dtrunc(&snippet, 90))
+                .put("path", path)
+                .put("content_hit", crate::width::dtrunc(&snippet, 120)),
+        );
+    }
+    rows
+}
+
 pub fn scoped_rows(scope: Scope, term: &str, static_items: &[Item]) -> Vec<Item> {
     use Kind::*;
     if scope == Scope::Running {
@@ -2491,7 +2573,13 @@ pub fn scoped_rows(scope: Scope, term: &str, static_items: &[Item]) -> Vec<Item>
     if scope == Scope::Sessions {
         return crate::sources::sessions::search(term);
     }
+    if scope == Scope::Content {
+        return search_file_contents(term, 40);
+    }
     if scope == Scope::Files {
+        if let Some(content_q) = term.strip_prefix("in:") {
+            return search_file_contents(content_q.trim(), 40);
+        }
         ensure_fileindex_if_missing();
         let mut rows: Vec<Item> = static_items
             .iter()
@@ -2533,7 +2621,7 @@ pub fn scoped_rows(scope: Scope, term: &str, static_items: &[Item]) -> Vec<Item>
         let (filters, needles) = parse_agent_filters(term);
         return static_items
             .iter()
-            .filter(|it| matches!(it.kind, Msg | Agent | Run | Skill | Config))
+            .filter(|it| matches!(it.kind, Msg | Agent | Run | Skill | Mcp | Config))
             .filter(|it| crate::archive::visible(it))
             .filter(|it| matches_agent_filters(it, &filters, &needles))
             .take(200)
@@ -2571,7 +2659,8 @@ pub fn scoped_rows(scope: Scope, term: &str, static_items: &[Item]) -> Vec<Item>
     }
     if scope == Scope::Skills {
         let kind = Skill;
-        let (archive_view, needles) = capability_archive_filter(term);
+        let (archive_view, rest) = capability_archive_filter(term);
+        let (filters, needles) = parse_agent_filters(&rest);
         return static_items
             .iter()
             .filter(|item| item.kind == kind)
@@ -2580,7 +2669,17 @@ pub fn scoped_rows(scope: Scope, term: &str, static_items: &[Item]) -> Vec<Item>
                 CapabilityArchiveView::Archived => item.get("archived") == "true",
                 CapabilityArchiveView::All => true,
             })
-            .filter(|item| matches_terms(item, &needles))
+            .filter(|item| matches_agent_filters(item, &filters, &needles))
+            .take(200)
+            .cloned()
+            .collect();
+    }
+    if scope == Scope::Mcp {
+        let (filters, needles) = parse_agent_filters(term);
+        return static_items
+            .iter()
+            .filter(|item| item.kind == Mcp)
+            .filter(|item| matches_agent_filters(item, &filters, &needles))
             .take(200)
             .cloned()
             .collect();
@@ -2600,11 +2699,11 @@ pub fn scoped_rows(scope: Scope, term: &str, static_items: &[Item]) -> Vec<Item>
         Scope::Ports => kind == Port,
         Scope::Processes => kind == Proc,
         Scope::Containers => kind == Container,
-        Scope::Skills => false,
+        Scope::Skills | Scope::Mcp => false,
         Scope::Config => kind == Config,
         Scope::Settings => kind == Setting,
         Scope::Quicklinks | Scope::Prompt => false,
-        Scope::Agent | Scope::Running | Scope::Sessions | Scope::Files => false,
+        Scope::Agent | Scope::Running | Scope::Sessions | Scope::Files | Scope::Content => false,
     };
     static_items.iter()
         .filter(|it| wanted(it.kind) && matches_terms(it, term))
@@ -4059,6 +4158,21 @@ pub fn dynamic_rows_with(q: &str, static_items: &[Item]) -> Vec<Item> {
         if let Some(id) = crate::calc::uuid_v4() {
             rows.push(Item::new(id.clone(), Kind::Calc).title(id).sub("random UUID v4"));
         }
+    }
+    if q.trim().eq_ignore_ascii_case("stats") || q.trim().eq_ignore_ascii_case("wrapped") {
+        rows.push(crate::stats::stats_row(static_items));
+    }
+    if let Some(color) = crate::calc::color_convert(q) {
+        rows.push(
+            Item::new(color.primary.clone(), Kind::Calc)
+                .title(color.primary)
+                .sub(color.detail)
+                .put("swatch", color.hex.clone())
+                .put("color_hex", color.hex)
+                .put("color_rgb", color.rgb)
+                .put("color_hsl", color.hsl)
+                .put("color_oklch", color.oklch),
+        );
     }
     if let Some(v) = crate::calc::calc(q) {
         rows.push(Item::new(v.clone(), Kind::Calc).title(v).sub(q.trim()));

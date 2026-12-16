@@ -173,6 +173,7 @@ pub fn actions_for(it: &Item, surface: crate::defaults::Surface) -> Vec<Act> {
         Kind::Agent => {
             let n = it.get("agent").to_string();
             let mut v = Vec::new();
+            v.push(a("agent-start-terminal", format!("Start {n} in terminal"), "launch in new terminal tab"));
             if it.get("run_count").parse::<usize>().unwrap_or(0) > 0 {
                 v.push(a("agent-runs", "Running instances…", it.get("run_count")));
             }
@@ -187,6 +188,14 @@ pub fn actions_for(it: &Item, surface: crate::defaults::Surface) -> Vec<Act> {
                     format!("{} · {}", crate::width::dtrunc(&s.title, 40), s.fields.get(2).cloned().unwrap_or_default()),
                 ));
                 v.push(a("agent-sessions", "Browse conversations…", it.fields.get(2).cloned().unwrap_or_default()));
+            }
+            let sk_n = it.get("skill_count").parse::<usize>().unwrap_or(0);
+            if sk_n > 0 {
+                v.push(a("agent-skills", format!("Browse {n} skills…"), format!("{sk_n} skills")));
+            }
+            let mc_n = it.get("mcp_count").parse::<usize>().unwrap_or(0);
+            if mc_n > 0 {
+                v.push(a("agent-mcps", format!("Browse {n} MCP servers…"), format!("{mc_n} servers")));
             }
             if crate::agent::get(&n).is_some_and(|spec| spec.capabilities.ask) {
                 v.push((leak(format!("askagent:{n}")), format!("Ask {n} a one-off question"), "answer here".into()));
@@ -327,6 +336,10 @@ pub fn actions_for(it: &Item, surface: crate::defaults::Surface) -> Vec<Act> {
             if !target.is_empty() {
                 v.push(a("open", "Open SKILL.md in editor", &target));
             }
+            let is_shared = it.get("agent").split(',').any(|ag| ag.trim() == "shared");
+            if !is_shared && !it.get("dir").is_empty() {
+                v.push(a("skill-link-shared", "Share with all agents", "symlink into ~/.agents/skills"));
+            }
             // …and where there is more than one copy, all of them. With one
             // copy `Open` above already is this, and a row that opens the
             // same directory twice under two names teaches you not to read
@@ -341,6 +354,28 @@ pub fn actions_for(it: &Item, surface: crate::defaults::Surface) -> Vec<Act> {
             // on a number the row only hints at.
             with_options(&mut v, it, "rm", "Delete {} copy…", "Delete a copy…",
                          "moves it to the Trash");
+            v
+        }
+        Kind::Mcp => {
+            let mut v = vec![
+                a("mcp-copy-snippet", "Copy redacted JSON config", "portable mcpServers entry"),
+            ];
+            let has_codex = it.get("agent").split(',').any(|ag| ag.trim() == "codex");
+            if has_codex {
+                let enabled = it.get("enabled") != "false";
+                v.push(a(
+                    "mcp-toggle",
+                    if enabled { "Disable in Codex" } else { "Enable in Codex" },
+                    "~/.codex/config.toml",
+                ));
+            }
+            let path = it.get("path");
+            if !path.is_empty() {
+                let short = crate::paths::tilde(path);
+                v.push(a("reveal-finder", "Reveal config in Finder", short.clone()));
+                v.push(a("copyabs", "Copy config path", short));
+            }
+            v.push(a("mcp-copy-name", "Copy server name", it.get("name")));
             v
         }
         Kind::Find if it.get("index_kind") == "folder" => folder_actions(it),
@@ -382,6 +417,13 @@ pub fn actions_for(it: &Item, surface: crate::defaults::Surface) -> Vec<Act> {
         // Enter copies the translation, so only its original is new.
         Kind::Translate => vec![a("tr_src", "Copy the original", it.get("source"))],
         // Copying the result is the whole intent, and Enter already does it.
+        // For Color Converter rows, offer all 4 formats (HEX, RGB, HSL, OKLCH).
+        Kind::Calc if !it.get("swatch").is_empty() => vec![
+            a("color-hex", "Copy HEX", it.get("color_hex")),
+            a("color-rgb", "Copy RGB", it.get("color_rgb")),
+            a("color-hsl", "Copy HSL", it.get("color_hsl")),
+            a("color-oklch", "Copy OKLCH", it.get("color_oklch")),
+        ],
         Kind::Calc => vec![],
         // A template quicklink is a Quicklink, and the block below gives it
         // the same rename, re-point and remove verbs as a fixed one. It used
@@ -508,6 +550,7 @@ pub fn actions_for(it: &Item, surface: crate::defaults::Surface) -> Vec<Act> {
             | Kind::Session
             | Kind::App
             | Kind::Skill
+            | Kind::Mcp
             | Kind::Setting
             | Kind::File
             | Kind::Find
@@ -890,6 +933,38 @@ pub fn apply(id: &str, it: &Item) -> i32 {
             "INSERT",
             &crate::defaults::text_for(it, crate::defaults::Text::SkillFile),
         ),
+        "skill-link-shared" => {
+            match crate::sources::mcp::link_skill_to_shared(it.get("dir"), it.get("name")) {
+                Ok(dest) => ui::note(&format!("shared at {}", crate::paths::tilde(&dest.to_string_lossy()))),
+                Err(e) => {
+                    ui::note(&e);
+                    return 2;
+                }
+            }
+        }
+        "mcp-copy-snippet" => {
+            let snippet = crate::sources::mcp::portable_snippet(it);
+            ui::copy(&snippet);
+            ui::note("copied redacted MCP config JSON");
+        }
+        "mcp-copy-name" => {
+            ui::copy(it.get("name"));
+            ui::note(&format!("copied {}", it.get("name")));
+        }
+        "color-hex" => ui::copy(it.get("color_hex")),
+        "color-rgb" => ui::copy(it.get("color_rgb")),
+        "color-hsl" => ui::copy(it.get("color_hsl")),
+        "color-oklch" => ui::copy(it.get("color_oklch")),
+        "mcp-toggle" => {
+            let enable = it.get("enabled") == "false";
+            match crate::sources::mcp::toggle_codex_enabled(it.get("name"), enable) {
+                Ok(msg) => ui::note(&msg),
+                Err(e) => {
+                    ui::note(&e);
+                    return 2;
+                }
+            }
+        }
         "editsnips" => ui::emit("INSERT", &format!("{editor} {}", shq(&crate::paths::config().join("snippets.toml").to_string_lossy()))),
         "editssh" => ui::emit("INSERT", &format!("{editor} ~/.ssh/config")),
         // No confirmation, on either creation path.

@@ -139,6 +139,11 @@ struct RowModel {
     let badge: String
     let color: String
     let detail: String
+    let meta: String
+    let isPath: Bool
+    let section: String?
+    let statusDot: String?
+    let swatch: String?
     let primaryLabel: String
     let canReveal: Bool
     let canTerminal: Bool
@@ -160,6 +165,11 @@ struct RowModel {
         self.badge = dict["badge"] as? String ?? ""
         self.color = dict["color"] as? String ?? "gray"
         self.detail = dict["detail"] as? String ?? ""
+        self.meta = dict["meta"] as? String ?? ""
+        self.isPath = dict["is_path"] as? Bool ?? false
+        self.section = dict["section"] as? String
+        self.statusDot = dict["status_dot"] as? String
+        self.swatch = dict["swatch"] as? String
         self.primaryLabel = dict["primary_label"] as? String ?? "Select"
         self.canReveal = dict["can_reveal"] as? Bool ?? false
         self.canTerminal = dict["can_terminal"] as? Bool ?? false
@@ -181,6 +191,51 @@ struct ActionModel {
     let sub: String
     let destructive: Bool
 }
+
+struct WidgetModel {
+    let id: String
+    let tab: String
+    let title: String
+    let value: String
+    let sub: String
+    let dot: String
+    let icon: String
+
+    init?(dict: [String: Any]) {
+        guard let id = dict["id"] as? String,
+              let title = dict["title"] as? String,
+              let value = dict["value"] as? String else { return nil }
+        self.id = id
+        self.tab = dict["tab"] as? String ?? "home"
+        self.title = title
+        self.value = value
+        self.sub = dict["sub"] as? String ?? ""
+        self.dot = dict["dot"] as? String ?? "gray"
+        self.icon = dict["icon"] as? String ?? "sparkles"
+    }
+}
+
+enum DisplayEntry {
+    case section(String)
+    case row(RowModel, Int) // (model, 0-based actionable index for ⌘1..9)
+    case action(ActionModel)
+}
+
+struct TabSpec {
+    let id: String
+    let title: String
+    let placeholder: String
+}
+
+let PANEL_TABS: [TabSpec] = [
+    TabSpec(id: "home", title: "Home", placeholder: "Search agents, skills, MCP, sessions, files, calc…"),
+    TabSpec(id: "agents", title: "Agents", placeholder: "Filter running & installed agents…"),
+    TabSpec(id: "skills", title: "Skills", placeholder: "Search installed skills across all agents…"),
+    TabSpec(id: "mcp", title: "MCP", placeholder: "Search MCP servers across Claude, Codex, Cursor, Gemini…"),
+    TabSpec(id: "sessions", title: "Sessions", placeholder: "Search past conversations (try agent:claude)…"),
+    TabSpec(id: "files", title: "Files", placeholder: "Search indexed files & folders…"),
+    TabSpec(id: "clipboard", title: "Clipboard", placeholder: "Search clipboard history…"),
+]
 
 // MARK: - Hotkey Parser (Carbon RegisterEventHotKey — ZERO Accessibility needed!)
 
@@ -226,8 +281,10 @@ func parseCarbonHotkey(_ spec: String) -> ParsedHotkey {
     return ParsedHotkey(keyCode: code, modifiers: mods, raw: spec)
 }
 
-func badgeNSColor(_ name: String) -> NSColor {
-    switch name {
+// MARK: - Visual Styling Helpers
+
+func accentColor(for colorName: String) -> NSColor {
+    switch colorName {
     case "magenta": return NSColor.systemPurple
     case "cyan": return NSColor.systemTeal
     case "yellow": return NSColor.systemOrange
@@ -238,101 +295,410 @@ func badgeNSColor(_ name: String) -> NSColor {
     }
 }
 
-// MARK: - Custom Key-Capturing Panel & Search Field
+func dotColor(for name: String) -> NSColor {
+    switch name {
+    case "green": return NSColor.systemGreen
+    case "amber": return NSColor.systemOrange
+    case "red": return NSColor.systemRed
+    case "blue": return NSColor.systemBlue
+    case "purple": return NSColor.systemPurple
+    case "teal": return NSColor.systemTeal
+    default: return NSColor.secondaryLabelColor
+    }
+}
+
+func nsColor(fromHex hex: String) -> NSColor? {
+    let clean = hex.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "#", with: "")
+    guard clean.count == 6, let val = UInt32(clean, radix: 16) else { return nil }
+    let r = CGFloat((val >> 16) & 0xFF) / 255.0
+    let g = CGFloat((val >> 8) & 0xFF) / 255.0
+    let b = CGFloat(val & 0xFF) / 255.0
+    return NSColor(srgbRed: r, green: g, blue: b, alpha: 1.0)
+}
+
+func symbolName(for row: RowModel) -> String {
+    if row.badge == "update" { return "arrow.down.circle.fill" }
+    switch row.kind {
+    case "msg": return "exclamationmark.bubble.fill"
+    case "agent": return "cpu"
+    case "run": return "bolt.circle.fill"
+    case "skill": return "sparkles"
+    case "mcp": return "puzzlepiece.extension"
+    case "session": return "bubble.left.and.bubble.right"
+    case "config": return "doc.badge.gearshape"
+    case "setting": return "slider.horizontal.3"
+    case "search": return "magnifyingglass.circle"
+    case "translate": return "character.book.closed"
+    case "rewrite": return "wand.and.stars"
+    case "calc": return "equal.square"
+    case "port": return "network"
+    case "proc": return "gauge.with.needle"
+    case "link": return "globe"
+    case "container": return "shippingbox"
+    case "snippet": return "curlybraces"
+    case "clip": return "doc.on.clipboard"
+    case "ssh": return "terminal"
+    case "app": return "app.dashed"
+    case "dir": return "folder.fill"
+    case "find": return row.meta == "folder" ? "folder.fill" : "doc.text"
+    case "file": return "doc.text"
+    case "git": return "arrow.triangle.branch"
+    case "script": return "play.rectangle"
+    case "history": return "clock.arrow.circlepath"
+    default: return "chevron.right.square"
+    }
+}
+
+// MARK: - Custom Views
 
 final class LauncherPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 }
 
-final class RowCellView: NSTableCellView {
-    let badgePill = NSTextField(labelWithString: "")
-    let titleLabel = NSTextField(labelWithString: "")
-    let detailLabel = NSTextField(labelWithString: "")
-    let shortcutLabel = NSTextField(labelWithString: "")
+final class RoundedSelectionRowView: NSTableRowView {
+    override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
+
+    override func drawSelection(in dirtyRect: NSRect) {
+        guard selectionHighlightStyle != .none else { return }
+        let rect = bounds.insetBy(dx: 8, dy: 2)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
+        NSColor.labelColor.withAlphaComponent(0.11).setFill()
+        path.fill()
+    }
+}
+
+final class SectionHeaderCellView: NSTableCellView {
+    let label = NSTextField(labelWithString: "")
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        badgePill.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .semibold)
-        badgePill.alignment = .center
-        badgePill.wantsLayer = true
-        badgePill.layer?.cornerRadius = 4
-        badgePill.layer?.masksToBounds = true
-        badgePill.translatesAutoresizingMaskIntoConstraints = false
-
-        titleLabel.font = NSFont.systemFont(ofSize: 13.5, weight: .medium)
-        titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.maximumNumberOfLines = 1
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        detailLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
-        detailLabel.textColor = .secondaryLabelColor
-        detailLabel.lineBreakMode = .byTruncatingMiddle
-        detailLabel.maximumNumberOfLines = 1
-        detailLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        shortcutLabel.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
-        shortcutLabel.textColor = .tertiaryLabelColor
-        shortcutLabel.alignment = .right
-        shortcutLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        addSubview(badgePill)
-        addSubview(titleLabel)
-        addSubview(detailLabel)
-        addSubview(shortcutLabel)
-
-        badgePill.setContentHuggingPriority(.required, for: .horizontal)
-        shortcutLabel.setContentHuggingPriority(.required, for: .horizontal)
-        titleLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
-        detailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
+        label.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        label.textColor = .tertiaryLabelColor
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
         NSLayoutConstraint.activate([
-            badgePill.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            badgePill.centerYAnchor.constraint(equalTo: centerYAnchor),
-            badgePill.widthAnchor.constraint(equalToConstant: 66),
-            badgePill.heightAnchor.constraint(equalToConstant: 20),
-
-            titleLabel.leadingAnchor.constraint(equalTo: badgePill.trailingAnchor, constant: 10),
-            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            titleLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 260),
-
-            detailLabel.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 10),
-            detailLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            detailLabel.trailingAnchor.constraint(lessThanOrEqualTo: shortcutLabel.leadingAnchor, constant: -8),
-
-            shortcutLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            shortcutLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            shortcutLabel.widthAnchor.constraint(equalToConstant: 28),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3),
         ])
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func configure(row: RowModel, index: Int) {
-        let color = badgeNSColor(row.color)
-        badgePill.stringValue = row.badge.isEmpty ? row.kind : row.badge
-        badgePill.textColor = color
-        badgePill.layer?.backgroundColor = color.withAlphaComponent(0.14).cgColor
+    func configure(_ title: String) {
+        label.stringValue = title.uppercased()
+    }
+}
 
-        if let group = row.settingGroup, let val = row.settingValue {
-            badgePill.stringValue = group
-            titleLabel.stringValue = row.title
-            detailLabel.stringValue = "\(val)   ·   \(row.detail)"
+final class RowCellView: NSTableCellView {
+    let iconWell = NSView()
+    let iconView = NSImageView()
+    let statusDotView = NSView()
+    let titleLabel = NSTextField(labelWithString: "")
+    let detailLabel = NSTextField(labelWithString: "")
+    let metaLabel = NSTextField(labelWithString: "")
+    let shortcutLabel = NSTextField(labelWithString: "")
+
+    private var titleTopConstraint: NSLayoutConstraint!
+    private var titleCenterConstraint: NSLayoutConstraint!
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+
+        iconWell.wantsLayer = true
+        iconWell.layer?.cornerRadius = 7
+        iconWell.layer?.masksToBounds = false
+        iconWell.translatesAutoresizingMaskIntoConstraints = false
+
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconWell.addSubview(iconView)
+
+        statusDotView.wantsLayer = true
+        statusDotView.layer?.cornerRadius = 3.5
+        statusDotView.layer?.borderWidth = 1.2
+        statusDotView.layer?.borderColor = NSColor.windowBackgroundColor.cgColor
+        statusDotView.isHidden = true
+        statusDotView.translatesAutoresizingMaskIntoConstraints = false
+        iconWell.addSubview(statusDotView)
+
+        titleLabel.font = NSFont.systemFont(ofSize: 13.5, weight: .medium)
+        titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.maximumNumberOfLines = 1
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        detailLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+        detailLabel.textColor = .secondaryLabelColor
+        detailLabel.lineBreakMode = .byTruncatingTail
+        detailLabel.maximumNumberOfLines = 1
+        detailLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        metaLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        metaLabel.textColor = .tertiaryLabelColor
+        metaLabel.alignment = .right
+        metaLabel.lineBreakMode = .byTruncatingTail
+        metaLabel.maximumNumberOfLines = 1
+        metaLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        shortcutLabel.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
+        shortcutLabel.textColor = .tertiaryLabelColor
+        shortcutLabel.alignment = .right
+        shortcutLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(iconWell)
+        addSubview(titleLabel)
+        addSubview(detailLabel)
+        addSubview(metaLabel)
+        addSubview(shortcutLabel)
+
+        metaLabel.setContentHuggingPriority(.required, for: .horizontal)
+        metaLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        shortcutLabel.setContentHuggingPriority(.required, for: .horizontal)
+        shortcutLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        detailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        titleTopConstraint = titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 6)
+        titleCenterConstraint = titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor)
+
+        NSLayoutConstraint.activate([
+            iconWell.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            iconWell.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconWell.widthAnchor.constraint(equalToConstant: 28),
+            iconWell.heightAnchor.constraint(equalToConstant: 28),
+
+            iconView.centerXAnchor.constraint(equalTo: iconWell.centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: iconWell.centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 16),
+            iconView.heightAnchor.constraint(equalToConstant: 16),
+
+            statusDotView.widthAnchor.constraint(equalToConstant: 7),
+            statusDotView.heightAnchor.constraint(equalToConstant: 7),
+            statusDotView.trailingAnchor.constraint(equalTo: iconWell.trailingAnchor, constant: 1.5),
+            statusDotView.bottomAnchor.constraint(equalTo: iconWell.bottomAnchor, constant: 1.5),
+
+            titleLabel.leadingAnchor.constraint(equalTo: iconWell.trailingAnchor, constant: 11),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: metaLabel.leadingAnchor, constant: -10),
+            titleTopConstraint,
+
+            detailLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            detailLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 1.5),
+            detailLabel.trailingAnchor.constraint(lessThanOrEqualTo: metaLabel.leadingAnchor, constant: -10),
+
+            metaLabel.trailingAnchor.constraint(equalTo: shortcutLabel.leadingAnchor, constant: -8),
+            metaLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            metaLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 170),
+
+            shortcutLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            shortcutLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            shortcutLabel.widthAnchor.constraint(equalToConstant: 24),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func setSymbol(_ name: String, tint: NSColor) {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
+        if let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg) {
+            iconView.image = img
+            iconView.contentTintColor = tint
         } else {
-            titleLabel.stringValue = row.title
-            detailLabel.stringValue = row.detail
+            iconView.image = nil
         }
-        shortcutLabel.stringValue = index < 9 ? "⌘\(index + 1)" : ""
+        iconWell.layer?.backgroundColor = tint.withAlphaComponent(0.14).cgColor
+    }
+
+    func configure(row: RowModel, actionIndex: Int) {
+        if let hex = row.swatch, let swatchColor = nsColor(fromHex: hex) {
+            iconView.image = nil
+            iconWell.layer?.backgroundColor = swatchColor.cgColor
+            iconWell.layer?.borderWidth = 1
+            iconWell.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.22).cgColor
+        } else {
+            let tint = accentColor(for: row.color)
+            iconWell.layer?.borderWidth = 0
+            setSymbol(symbolName(for: row), tint: tint)
+        }
+
+        if let dot = row.statusDot {
+            statusDotView.isHidden = false
+            statusDotView.layer?.backgroundColor = dotColor(for: dot).cgColor
+        } else {
+            statusDotView.isHidden = true
+        }
+
+        titleLabel.stringValue = row.title
+        titleLabel.textColor = .labelColor
+
+        let sub: String
+        let rightMeta: String
+        if let val = row.settingValue {
+            sub = row.detail
+            rightMeta = val
+        } else {
+            sub = row.detail
+            rightMeta = row.meta
+        }
+
+        detailLabel.stringValue = sub
+        detailLabel.lineBreakMode = row.isPath ? .byTruncatingMiddle : .byTruncatingTail
+        detailLabel.isHidden = sub.isEmpty
+        titleTopConstraint.isActive = !sub.isEmpty
+        titleCenterConstraint.isActive = sub.isEmpty
+
+        metaLabel.stringValue = rightMeta
+        shortcutLabel.stringValue = actionIndex < 9 ? "⌘\(actionIndex + 1)" : ""
     }
 
     func configureAction(_ act: ActionModel) {
-        let color: NSColor = act.destructive ? .systemRed : .systemBlue
-        badgePill.stringValue = act.destructive ? "danger" : "action"
-        badgePill.textColor = color
-        badgePill.layer?.backgroundColor = color.withAlphaComponent(0.14).cgColor
+        let tint: NSColor = act.destructive ? .systemRed : .systemBlue
+        iconWell.layer?.borderWidth = 0
+        setSymbol(act.destructive ? "trash" : "bolt", tint: tint)
+        statusDotView.isHidden = true
+
         titleLabel.stringValue = act.label
+        titleLabel.textColor = act.destructive ? .systemRed : .labelColor
+
         detailLabel.stringValue = act.sub
+        detailLabel.lineBreakMode = .byTruncatingTail
+        detailLabel.isHidden = act.sub.isEmpty
+        titleTopConstraint.isActive = !act.sub.isEmpty
+        titleCenterConstraint.isActive = act.sub.isEmpty
+
+        metaLabel.stringValue = ""
         shortcutLabel.stringValue = ""
+    }
+}
+
+final class WidgetCardButton: NSControl {
+    let tabId: String
+    private let dotView = NSView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let valueLabel = NSTextField(labelWithString: "")
+    private let subLabel = NSTextField(labelWithString: "")
+    private var onTap: ((String) -> Void)?
+
+    init(widget: WidgetModel, onTap: @escaping (String) -> Void) {
+        self.tabId = widget.tab
+        self.onTap = onTap
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 9
+        layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.055).cgColor
+        layer?.borderWidth = 0.75
+        layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.25).cgColor
+        translatesAutoresizingMaskIntoConstraints = false
+
+        dotView.wantsLayer = true
+        dotView.layer?.cornerRadius = 3
+        dotView.layer?.backgroundColor = dotColor(for: widget.dot).cgColor
+        dotView.translatesAutoresizingMaskIntoConstraints = false
+
+        titleLabel.stringValue = widget.title
+        titleLabel.font = NSFont.systemFont(ofSize: 9.5, weight: .semibold)
+        titleLabel.textColor = .tertiaryLabelColor
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        valueLabel.stringValue = widget.value
+        valueLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        valueLabel.textColor = .labelColor
+        valueLabel.lineBreakMode = .byTruncatingTail
+        valueLabel.maximumNumberOfLines = 1
+        valueLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        subLabel.stringValue = widget.sub
+        subLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
+        subLabel.textColor = .secondaryLabelColor
+        subLabel.lineBreakMode = .byTruncatingTail
+        subLabel.maximumNumberOfLines = 1
+        subLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(dotView)
+        addSubview(titleLabel)
+        addSubview(valueLabel)
+        addSubview(subLabel)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 56),
+
+            dotView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            dotView.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+            dotView.widthAnchor.constraint(equalToConstant: 6),
+            dotView.heightAnchor.constraint(equalToConstant: 6),
+
+            titleLabel.leadingAnchor.constraint(equalTo: dotView.trailingAnchor, constant: 5),
+            titleLabel.centerYAnchor.constraint(equalTo: dotView.centerYAnchor),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8),
+
+            valueLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            valueLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            valueLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 3),
+
+            subLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            subLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            subLabel.topAnchor.constraint(equalTo: valueLabel.bottomAnchor, constant: 1),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func mouseDown(with event: NSEvent) {
+        layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.12).cgColor
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.055).cgColor
+        onTap?(tabId)
+    }
+}
+
+final class TabPillButton: NSButton {
+    let tabId: String
+
+    init(tabId: String, title: String) {
+        self.tabId = tabId
+        super.init(frame: .zero)
+        self.title = title
+        self.isBordered = false
+        self.bezelStyle = .inline
+        self.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        self.wantsLayer = true
+        self.layer?.cornerRadius = 6
+        self.translatesAutoresizingMaskIntoConstraints = false
+        setSelected(false)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func setSelected(_ selected: Bool) {
+        if selected {
+            self.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.14).cgColor
+            self.contentTintColor = .labelColor
+            self.attributedTitle = NSAttributedString(
+                string: title,
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+                    .foregroundColor: NSColor.labelColor,
+                ]
+            )
+        } else {
+            self.layer?.backgroundColor = NSColor.clear.cgColor
+            self.contentTintColor = .secondaryLabelColor
+            self.attributedTitle = NSAttributedString(
+                string: title,
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 12, weight: .regular),
+                    .foregroundColor: NSColor.secondaryLabelColor,
+                ]
+            )
+        }
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let s = super.intrinsicContentSize
+        return NSSize(width: s.width + 16, height: 24)
     }
 }
 
@@ -346,17 +712,24 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
     var panel: LauncherPanel!
     var searchField: NSTextField!
     var latencyLabel: NSTextField!
-    var hintLabel: NSTextField!
+    var tabBarStack: NSStackView!
+    var tabButtons: [TabPillButton] = []
+    var statusBanner: NSTextField!
+    var widgetContainer: NSStackView!
+    var widgetHeightConstraint: NSLayoutConstraint!
     var tableView: NSTableView!
     var scrollView: NSScrollView!
     var previewContainer: NSView!
     var previewImageView: NSImageView!
     var previewScroll: NSScrollView!
     var previewTextView: NSTextView!
-    var footerLabel: NSTextField!
+    var footerPrimaryLabel: NSTextField!
+    var footerHintLabel: NSTextField!
     var previewWidthConstraint: NSLayoutConstraint!
 
+    var activeTabIndex = 0
     var rows: [RowModel] = []
+    var displayEntries: [DisplayEntry] = []
     var actions: [ActionModel] = []
     var actionTarget: RowModel?
     var inActionsMode = false
@@ -366,6 +739,9 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
     var isClipboardScope = false
     var isSettingsScope = false
     var previousApp: NSRunningApplication?
+    var counts: [String: Int] = [:]
+    var widgets: [WidgetModel] = []
+    var uiScale: Int = 1 // 0 = Compact, 1 = Default, 2 = Large
 
     let queryQueue = DispatchQueue(label: "prelude.panel.query", qos: .userInteractive)
     var querySeq: UInt64 = 0
@@ -382,11 +758,14 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        if UserDefaults.standard.object(forKey: "PreludeInterfaceScale") != nil {
+            uiScale = max(0, min(2, UserDefaults.standard.integer(forKey: "PreludeInterfaceScale")))
+        }
         buildPanel()
+        applyInterfaceScale(announce: false)
         installKeyboardMonitor()
         registerGlobalHotKey()
         installSigUsr1Handler()
-        // Pre-warm the server connection in the background so the first hotkey is instant.
         queryQueue.async { [weak self] in
             _ = self?.client.rpc(["op": "ping"])
         }
@@ -438,13 +817,12 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
         let src = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
         src.setEventHandler { [weak self] in self?.showPanel() }
         src.resume()
-        // Retain forever for process lifetime.
         objc_setAssociatedObject(self, "sigusr1", src, .OBJC_ASSOCIATION_RETAIN)
     }
 
     private func buildPanel() {
         let width: CGFloat = 780
-        let height: CGFloat = 490
+        let height: CGFloat = 530
         panel = LauncherPanel(
             contentRect: NSRect(x: 0, y: 0, width: width, height: height),
             styleMask: [.borderless, .fullSizeContentView],
@@ -461,25 +839,26 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
         panel.delegate = self
 
         let visual = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
-        visual.material = .hudWindow
+        visual.material = .popover
         visual.blendingMode = .behindWindow
         visual.state = .active
         visual.wantsLayer = true
         visual.layer?.cornerRadius = 14
         visual.layer?.masksToBounds = true
         visual.layer?.borderWidth = 1
-        visual.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+        visual.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.30).cgColor
         panel.contentView = visual
 
-        // Top search bar
-        let icon = NSTextField(labelWithString: "⌕")
-        icon.font = NSFont.systemFont(ofSize: 22, weight: .light)
-        icon.textColor = .secondaryLabelColor
-        icon.translatesAutoresizingMaskIntoConstraints = false
+        // Top Search Bar
+        let searchIcon = NSImageView()
+        let iconCfg = NSImage.SymbolConfiguration(pointSize: 16, weight: .medium)
+        searchIcon.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Search")?.withSymbolConfiguration(iconCfg)
+        searchIcon.contentTintColor = .secondaryLabelColor
+        searchIcon.translatesAutoresizingMaskIntoConstraints = false
 
         searchField = NSTextField()
-        searchField.placeholderString = "Search skills, sessions, apps, files, calc, : for scopes…"
-        searchField.font = NSFont.systemFont(ofSize: 18, weight: .regular)
+        searchField.placeholderString = PANEL_TABS[0].placeholder
+        searchField.font = NSFont.systemFont(ofSize: 17, weight: .regular)
         searchField.isBordered = false
         searchField.isBezeled = false
         searchField.drawsBackground = false
@@ -497,18 +876,49 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
         topDivider.boxType = .separator
         topDivider.translatesAutoresizingMaskIntoConstraints = false
 
-        hintLabel = NSTextField(labelWithString: "")
-        hintLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
-        hintLabel.textColor = .secondaryLabelColor
-        hintLabel.lineBreakMode = .byTruncatingTail
-        hintLabel.translatesAutoresizingMaskIntoConstraints = false
+        // Mode Tab Bar (replaces the noisy Tip line)
+        tabBarStack = NSStackView()
+        tabBarStack.orientation = .horizontal
+        tabBarStack.spacing = 4
+        tabBarStack.alignment = .centerY
+        tabBarStack.translatesAutoresizingMaskIntoConstraints = false
+
+        tabButtons = PANEL_TABS.enumerated().map { idx, spec in
+            let btn = TabPillButton(tabId: spec.id, title: spec.title)
+            btn.tag = idx
+            btn.target = self
+            btn.action = #selector(onTabClicked(_:))
+            tabBarStack.addArrangedSubview(btn)
+            return btn
+        }
+        tabButtons[0].setSelected(true)
+
+        // Contextual status / actions banner (hidden when showing normal tab bar)
+        statusBanner = NSTextField(labelWithString: "")
+        statusBanner.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        statusBanner.textColor = .secondaryLabelColor
+        statusBanner.lineBreakMode = .byTruncatingTail
+        statusBanner.isHidden = true
+        statusBanner.translatesAutoresizingMaskIntoConstraints = false
+
+        let subDivider = NSBox()
+        subDivider.boxType = .separator
+        subDivider.translatesAutoresizingMaskIntoConstraints = false
+
+        // Live Home Widgets Strip (Raycast v2.16 inspired — shown only on empty Home)
+        widgetContainer = NSStackView()
+        widgetContainer.orientation = .horizontal
+        widgetContainer.distribution = .fillEqually
+        widgetContainer.spacing = 8
+        widgetContainer.edgeInsets = NSEdgeInsets(top: 8, left: 14, bottom: 4, right: 14)
+        widgetContainer.translatesAutoresizingMaskIntoConstraints = false
+        widgetContainer.isHidden = true
 
         // List Table
         tableView = NSTableView()
         tableView.headerView = nil
         tableView.backgroundColor = .clear
-        tableView.rowHeight = 36
-        tableView.intercellSpacing = NSSize(width: 0, height: 2)
+        tableView.intercellSpacing = NSSize(width: 0, height: 1)
         tableView.selectionHighlightStyle = .regular
         tableView.allowsEmptySelection = false
         tableView.dataSource = self
@@ -526,10 +936,10 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
         scrollView.autohidesScrollers = true
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
-        // Right Preview Pane (Retina NSImageView + plain text view)
+        // Right Preview Pane
         previewContainer = NSView()
         previewContainer.wantsLayer = true
-        previewContainer.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.25).cgColor
+        previewContainer.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.20).cgColor
         previewContainer.translatesAutoresizingMaskIntoConstraints = false
 
         let previewSep = NSBox()
@@ -545,9 +955,9 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
         previewTextView.isEditable = false
         previewTextView.isSelectable = true
         previewTextView.drawsBackground = false
-        previewTextView.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        previewTextView.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
         previewTextView.textColor = .labelColor
-        previewTextView.textContainerInset = NSSize(width: 10, height: 10)
+        previewTextView.textContainerInset = NSSize(width: 12, height: 12)
 
         previewScroll = NSScrollView()
         previewScroll.documentView = previewTextView
@@ -560,56 +970,84 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
         previewContainer.addSubview(previewImageView)
         previewContainer.addSubview(previewScroll)
 
-        // Bottom Footer Bar
+        // Bottom Footer Bar (Clean 2-sided layout)
         let bottomDivider = NSBox()
         bottomDivider.boxType = .separator
         bottomDivider.translatesAutoresizingMaskIntoConstraints = false
 
-        footerLabel = NSTextField(labelWithString: "")
-        footerLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-        footerLabel.textColor = .secondaryLabelColor
-        footerLabel.lineBreakMode = .byTruncatingTail
-        footerLabel.translatesAutoresizingMaskIntoConstraints = false
+        footerPrimaryLabel = NSTextField(labelWithString: "")
+        footerPrimaryLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        footerPrimaryLabel.textColor = .labelColor
+        footerPrimaryLabel.lineBreakMode = .byTruncatingTail
+        footerPrimaryLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        visual.addSubview(icon)
+        footerHintLabel = NSTextField(labelWithString: "")
+        footerHintLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        footerHintLabel.textColor = .tertiaryLabelColor
+        footerHintLabel.alignment = .right
+        footerHintLabel.lineBreakMode = .byTruncatingTail
+        footerHintLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        visual.addSubview(searchIcon)
         visual.addSubview(searchField)
         visual.addSubview(latencyLabel)
         visual.addSubview(topDivider)
-        visual.addSubview(hintLabel)
+        visual.addSubview(tabBarStack)
+        visual.addSubview(statusBanner)
+        visual.addSubview(subDivider)
+        visual.addSubview(widgetContainer)
         visual.addSubview(scrollView)
         visual.addSubview(previewContainer)
         visual.addSubview(bottomDivider)
-        visual.addSubview(footerLabel)
+        visual.addSubview(footerPrimaryLabel)
+        visual.addSubview(footerHintLabel)
 
         previewWidthConstraint = previewContainer.widthAnchor.constraint(equalToConstant: 0)
+        widgetHeightConstraint = widgetContainer.heightAnchor.constraint(equalToConstant: 0)
+        footerPrimaryLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        footerHintLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         NSLayoutConstraint.activate([
-            icon.leadingAnchor.constraint(equalTo: visual.leadingAnchor, constant: 16),
-            icon.topAnchor.constraint(equalTo: visual.topAnchor, constant: 12),
-            icon.widthAnchor.constraint(equalToConstant: 24),
+            searchIcon.leadingAnchor.constraint(equalTo: visual.leadingAnchor, constant: 18),
+            searchIcon.topAnchor.constraint(equalTo: visual.topAnchor, constant: 16),
+            searchIcon.widthAnchor.constraint(equalToConstant: 20),
+            searchIcon.heightAnchor.constraint(equalToConstant: 20),
 
-            searchField.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 6),
-            searchField.centerYAnchor.constraint(equalTo: icon.centerYAnchor),
+            searchField.leadingAnchor.constraint(equalTo: searchIcon.trailingAnchor, constant: 10),
+            searchField.centerYAnchor.constraint(equalTo: searchIcon.centerYAnchor),
             searchField.trailingAnchor.constraint(equalTo: latencyLabel.leadingAnchor, constant: -8),
 
             latencyLabel.trailingAnchor.constraint(equalTo: visual.trailingAnchor, constant: -16),
-            latencyLabel.centerYAnchor.constraint(equalTo: icon.centerYAnchor),
-            latencyLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 72),
+            latencyLabel.centerYAnchor.constraint(equalTo: searchIcon.centerYAnchor),
+            latencyLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 56),
 
             topDivider.leadingAnchor.constraint(equalTo: visual.leadingAnchor),
             topDivider.trailingAnchor.constraint(equalTo: visual.trailingAnchor),
-            topDivider.topAnchor.constraint(equalTo: visual.topAnchor, constant: 50),
+            topDivider.topAnchor.constraint(equalTo: visual.topAnchor, constant: 52),
 
-            hintLabel.leadingAnchor.constraint(equalTo: visual.leadingAnchor, constant: 16),
-            hintLabel.trailingAnchor.constraint(equalTo: visual.trailingAnchor, constant: -16),
-            hintLabel.topAnchor.constraint(equalTo: topDivider.bottomAnchor, constant: 6),
+            tabBarStack.leadingAnchor.constraint(equalTo: visual.leadingAnchor, constant: 14),
+            tabBarStack.topAnchor.constraint(equalTo: topDivider.bottomAnchor, constant: 6),
+            tabBarStack.heightAnchor.constraint(equalToConstant: 24),
 
-            scrollView.leadingAnchor.constraint(equalTo: visual.leadingAnchor, constant: 6),
-            scrollView.topAnchor.constraint(equalTo: hintLabel.bottomAnchor, constant: 4),
+            statusBanner.leadingAnchor.constraint(equalTo: visual.leadingAnchor, constant: 16),
+            statusBanner.trailingAnchor.constraint(equalTo: visual.trailingAnchor, constant: -16),
+            statusBanner.centerYAnchor.constraint(equalTo: tabBarStack.centerYAnchor),
+
+            subDivider.leadingAnchor.constraint(equalTo: visual.leadingAnchor),
+            subDivider.trailingAnchor.constraint(equalTo: visual.trailingAnchor),
+            subDivider.topAnchor.constraint(equalTo: tabBarStack.bottomAnchor, constant: 6),
+
+            widgetContainer.leadingAnchor.constraint(equalTo: visual.leadingAnchor),
+            widgetContainer.trailingAnchor.constraint(equalTo: previewContainer.leadingAnchor),
+            widgetContainer.topAnchor.constraint(equalTo: subDivider.bottomAnchor),
+            widgetHeightConstraint,
+
+            scrollView.leadingAnchor.constraint(equalTo: visual.leadingAnchor),
+            scrollView.topAnchor.constraint(equalTo: widgetContainer.bottomAnchor, constant: 4),
             scrollView.bottomAnchor.constraint(equalTo: bottomDivider.topAnchor, constant: -4),
             scrollView.trailingAnchor.constraint(equalTo: previewContainer.leadingAnchor),
 
-            previewContainer.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
+            previewContainer.topAnchor.constraint(equalTo: subDivider.bottomAnchor),
             previewContainer.bottomAnchor.constraint(equalTo: bottomDivider.topAnchor),
             previewContainer.trailingAnchor.constraint(equalTo: visual.trailingAnchor),
             previewWidthConstraint,
@@ -619,10 +1057,10 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
             previewSep.bottomAnchor.constraint(equalTo: previewContainer.bottomAnchor),
             previewSep.widthAnchor.constraint(equalToConstant: 1),
 
-            previewImageView.leadingAnchor.constraint(equalTo: previewContainer.leadingAnchor, constant: 10),
-            previewImageView.trailingAnchor.constraint(equalTo: previewContainer.trailingAnchor, constant: -10),
-            previewImageView.topAnchor.constraint(equalTo: previewContainer.topAnchor, constant: 10),
-            previewImageView.bottomAnchor.constraint(equalTo: previewContainer.bottomAnchor, constant: -10),
+            previewImageView.leadingAnchor.constraint(equalTo: previewContainer.leadingAnchor, constant: 12),
+            previewImageView.trailingAnchor.constraint(equalTo: previewContainer.trailingAnchor, constant: -12),
+            previewImageView.topAnchor.constraint(equalTo: previewContainer.topAnchor, constant: 12),
+            previewImageView.bottomAnchor.constraint(equalTo: previewContainer.bottomAnchor, constant: -12),
 
             previewScroll.leadingAnchor.constraint(equalTo: previewContainer.leadingAnchor, constant: 2),
             previewScroll.trailingAnchor.constraint(equalTo: previewContainer.trailingAnchor, constant: -2),
@@ -633,10 +1071,104 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
             bottomDivider.trailingAnchor.constraint(equalTo: visual.trailingAnchor),
             bottomDivider.bottomAnchor.constraint(equalTo: visual.bottomAnchor, constant: -34),
 
-            footerLabel.leadingAnchor.constraint(equalTo: visual.leadingAnchor, constant: 16),
-            footerLabel.trailingAnchor.constraint(equalTo: visual.trailingAnchor, constant: -16),
-            footerLabel.centerYAnchor.constraint(equalTo: visual.bottomAnchor, constant: -17),
+            footerPrimaryLabel.leadingAnchor.constraint(equalTo: visual.leadingAnchor, constant: 16),
+            footerPrimaryLabel.centerYAnchor.constraint(equalTo: visual.bottomAnchor, constant: -17),
+
+            footerHintLabel.leadingAnchor.constraint(greaterThanOrEqualTo: footerPrimaryLabel.trailingAnchor, constant: 12),
+            footerHintLabel.trailingAnchor.constraint(equalTo: visual.trailingAnchor, constant: -16),
+            footerHintLabel.centerYAnchor.constraint(equalTo: visual.bottomAnchor, constant: -17),
         ])
+    }
+
+    // MARK: - Tabs
+
+    @objc func onTabClicked(_ sender: NSButton) {
+        selectTab(index: sender.tag)
+    }
+
+    func selectTab(index: Int) {
+        let clamped = (index + PANEL_TABS.count) % PANEL_TABS.count
+        activeTabIndex = clamped
+        inActionsMode = false
+        showNormalTabBar()
+        updateTabButtonsUI()
+        searchField.placeholderString = PANEL_TABS[clamped].placeholder
+        panel.makeFirstResponder(searchField)
+        runQuery(searchField.stringValue)
+    }
+
+    private func updateTabButtonsUI() {
+        for (idx, btn) in tabButtons.enumerated() {
+            let spec = PANEL_TABS[idx]
+            var label = spec.title
+            if spec.id == "agents", let running = counts["running"], running > 0 {
+                label = "Agents · \(running) live"
+            } else if spec.id == "mcp", let n = counts["mcp"], n > 0 {
+                label = "MCP · \(n)"
+            }
+            btn.title = label
+            btn.setSelected(idx == activeTabIndex)
+        }
+    }
+
+    private func showBanner(_ text: String, temporary: Bool = false) {
+        tabBarStack.isHidden = true
+        statusBanner.stringValue = text
+        statusBanner.isHidden = false
+        if temporary {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) { [weak self] in
+                guard let self = self, !self.inActionsMode else { return }
+                self.showNormalTabBar()
+            }
+        }
+    }
+
+    private func showNormalTabBar() {
+        statusBanner.isHidden = true
+        tabBarStack.isHidden = false
+    }
+
+    private func updateWidgetsUI() {
+        let shouldShow = !inActionsMode && !widgets.isEmpty && searchField.stringValue.trimmingCharacters(in: .whitespaces).isEmpty && activeTabIndex == 0
+        for v in widgetContainer.arrangedSubviews {
+            widgetContainer.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        if shouldShow {
+            for w in widgets {
+                let card = WidgetCardButton(widget: w) { [weak self] targetTab in
+                    guard let self = self else { return }
+                    if let idx = PANEL_TABS.firstIndex(where: { $0.id == targetTab }) {
+                        self.selectTab(index: idx)
+                    }
+                }
+                widgetContainer.addArrangedSubview(card)
+            }
+            widgetContainer.isHidden = false
+            widgetHeightConstraint.constant = 68
+        } else {
+            widgetContainer.isHidden = true
+            widgetHeightConstraint.constant = 0
+        }
+    }
+
+    /// Interface Size scaling (Raycast v0.66): Compact / Default / Large via ⌘- / ⌘0 / ⌘+
+    private func applyInterfaceScale(announce: Bool) {
+        let (w, h, searchPt, label): (CGFloat, CGFloat, CGFloat, String) = {
+            switch uiScale {
+            case 0: return (720, 485, 15.5, "Compact")
+            case 2: return (880, 620, 19.5, "Large")
+            default: return (780, 540, 17.0, "Default")
+            }
+        }()
+        UserDefaults.standard.set(uiScale, forKey: "PreludeInterfaceScale")
+        panel.setContentSize(NSSize(width: w, height: h))
+        searchField.font = NSFont.systemFont(ofSize: searchPt, weight: .regular)
+        centerPanelOnActiveScreen()
+        tableView.reloadData()
+        if announce {
+            showBanner("Interface Size: \(label)  (⌘- / ⌘0 / ⌘+)", temporary: true)
+        }
     }
 
     // MARK: - Show / Hide
@@ -654,6 +1186,10 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
         inActionsMode = false
         actionTarget = nil
         previewOpen = false
+        activeTabIndex = 0
+        showNormalTabBar()
+        updateTabButtonsUI()
+        searchField.placeholderString = PANEL_TABS[0].placeholder
         setPreviewVisible(false)
         searchField.stringValue = ""
         centerPanelOnActiveScreen()
@@ -686,14 +1222,15 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
         }
     }
 
-    // MARK: - Querying Prelude Server (Sub-millisecond over Unix Socket!)
+    // MARK: - Querying Prelude Server
 
     func runQuery(_ q: String) {
         querySeq &+= 1
         let seq = querySeq
+        let tabId = PANEL_TABS[activeTabIndex].id
         queryQueue.async { [weak self] in
             guard let self = self else { return }
-            let resp = self.client.rpc(["op": "query", "q": q, "limit": 60])
+            let resp = self.client.rpc(["op": "query", "q": q, "tab": tabId, "limit": 60])
             DispatchQueue.main.async {
                 guard seq == self.querySeq else { return }
                 guard let resp = resp, let rawRows = resp["rows"] as? [[String: Any]] else {
@@ -703,26 +1240,69 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
                 self.rows = rawRows.compactMap(RowModel.init)
                 self.isClipboardScope = resp["is_clipboard"] as? Bool ?? false
                 self.isSettingsScope = resp["is_settings"] as? Bool ?? false
-                let hint = resp["hint"] as? String ?? ""
-                self.hintLabel.stringValue = self.isSettingsScope
-                    ? "Settings · use ← / → to adjust, Enter to toggle or open"
-                    : hint
+                if let rawCounts = resp["counts"] as? [String: Any] {
+                    var parsedCounts: [String: Int] = [:]
+                    for (k, v) in rawCounts {
+                        if let n = v as? Int { parsedCounts[k] = n }
+                    }
+                    self.counts = parsedCounts
+                    self.updateTabButtonsUI()
+                }
+                if let rawWidgets = resp["widgets"] as? [[String: Any]] {
+                    self.widgets = rawWidgets.compactMap(WidgetModel.init)
+                } else {
+                    self.widgets = []
+                }
+                self.updateWidgetsUI()
+                if self.isSettingsScope {
+                    self.showBanner("Settings · ← / → to adjust, ↵ to toggle or open")
+                } else if !self.inActionsMode {
+                    self.showNormalTabBar()
+                }
                 let us = resp["elapsed_us"] as? Double ?? (resp["elapsed_us"] as? Int).map(Double.init) ?? 0
                 let ms = us / 1000.0
-                self.latencyLabel.stringValue = String(format: "%.2fms · %d", ms, self.rows.count)
+                self.latencyLabel.stringValue = String(format: "%.2fms", ms)
+                self.rebuildDisplayEntries()
                 self.tableView.reloadData()
-                if !self.rows.isEmpty {
-                    self.tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-                    self.tableView.scrollRowToVisible(0)
-                }
+                self.selectFirstSelectableRow()
                 self.setPreviewVisible(self.previewOpen || (self.isClipboardScope && !self.rows.isEmpty))
                 self.updateFooterAndPreview()
             }
         }
     }
 
+    private func rebuildDisplayEntries() {
+        var entries: [DisplayEntry] = []
+        if inActionsMode {
+            entries = actions.map { .action($0) }
+        } else {
+            var lastSection: String? = nil
+            for (idx, row) in rows.enumerated() {
+                if let sec = row.section, sec != lastSection {
+                    entries.append(.section(sec))
+                    lastSection = sec
+                }
+                entries.append(.row(row, idx))
+            }
+        }
+        displayEntries = entries
+    }
+
+    private func isSelectableEntry(_ idx: Int) -> Bool {
+        guard idx >= 0, idx < displayEntries.count else { return false }
+        if case .section = displayEntries[idx] { return false }
+        return true
+    }
+
+    private func selectFirstSelectableRow() {
+        if let first = displayEntries.indices.first(where: { isSelectableEntry($0) }) {
+            tableView.selectRowIndexes(IndexSet(integer: first), byExtendingSelection: false)
+            tableView.scrollRowToVisible(0)
+        }
+    }
+
     private func setPreviewVisible(_ show: Bool) {
-        let targetWidth: CGFloat = show ? 360 : 0
+        let targetWidth: CGFloat = show ? 350 : 0
         if previewWidthConstraint.constant != targetWidth {
             previewWidthConstraint.constant = targetWidth
         }
@@ -731,30 +1311,42 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
 
     private func currentRow() -> RowModel? {
         let idx = tableView.selectedRow
-        guard idx >= 0, idx < rows.count else { return nil }
-        return rows[idx]
+        guard idx >= 0, idx < displayEntries.count else { return nil }
+        if case .row(let model, _) = displayEntries[idx] { return model }
+        return nil
+    }
+
+    private func currentAction() -> ActionModel? {
+        let idx = tableView.selectedRow
+        guard idx >= 0, idx < displayEntries.count else { return nil }
+        if case .action(let act) = displayEntries[idx] { return act }
+        return nil
     }
 
     private func updateFooterAndPreview() {
         if inActionsMode {
-            footerLabel.stringValue = "↵ Run action    ·    Esc / ← Back to list"
+            footerPrimaryLabel.stringValue = "↵ Run action"
+            footerHintLabel.stringValue = "Esc / ← Back"
             return
         }
         guard let row = currentRow() else {
-            footerLabel.stringValue = "Type : for scopes · Esc Close"
+            footerPrimaryLabel.stringValue = "No matches"
+            footerHintLabel.stringValue = "⌘←/→ Tabs  ·  Esc Close"
             return
         }
-        var parts = ["↵ \(row.primaryLabel)"]
+        footerPrimaryLabel.stringValue = "↵ \(row.primaryLabel)"
+        var hints: [String] = []
         if row.kind == "setting", let l = row.settingLeft, let r = row.settingRight {
-            parts.append("← \(l)")
-            parts.append("→ \(r)")
+            hints.append("← \(l)")
+            hints.append("→ \(r)")
+        } else {
+            hints.append("⌘K Actions")
+            hints.append("⌘P Preview")
+            if row.canReveal { hints.append("⌘↵ Reveal") }
+            if row.canTerminal { hints.append("⌘⇧↵ Terminal") }
+            hints.append("⌘←/→ Tabs")
         }
-        if row.canReveal { parts.append("⌘↵ Reveal") }
-        if row.canTerminal { parts.append("⌘⇧↵ \(row.terminalLabel)") }
-        if row.canCopyPath { parts.append("⌘⌥↵ Copy path") }
-        parts.append("⌘K Actions")
-        parts.append("⌘P Preview")
-        footerLabel.stringValue = parts.joined(separator: "    ·    ")
+        footerHintLabel.stringValue = hints.joined(separator: "  ·  ")
 
         if !previewContainer.isHidden {
             loadPreview(for: row)
@@ -791,23 +1383,30 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
                 guard let self = self, let resp = resp else { return }
                 if let comp = resp["complete_query"] as? String, !comp.isEmpty {
                     self.inActionsMode = false
+                    self.activeTabIndex = 0
+                    self.updateTabButtonsUI()
+                    self.showNormalTabBar()
                     self.searchField.stringValue = comp
                     self.moveCaretToEnd()
                     self.runQuery(comp)
                     return
                 }
                 if resp["close"] as? Bool == true {
-                    // Instant 0ms dismiss so ⌘V lands immediately in the user's app!
                     self.hidePanel(restoreFocus: true)
                     return
                 }
                 if resp["reload"] as? Bool == true {
                     self.inActionsMode = false
+                    if let msg = resp["message"] as? String {
+                        self.showBanner(msg, temporary: true)
+                    } else {
+                        self.showNormalTabBar()
+                    }
                     self.runQuery(self.searchField.stringValue)
                     return
                 }
                 if let msg = resp["message"] as? String ?? resp["error"] as? String {
-                    self.hintLabel.stringValue = msg
+                    self.showBanner(msg, temporary: true)
                 }
             }
         }
@@ -834,11 +1433,11 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
                 self.actions = parsed
                 self.inActionsMode = true
                 self.setPreviewVisible(false)
-                self.hintLabel.stringValue = "Actions for “\(row.title)”"
+                self.updateWidgetsUI()
+                self.showBanner("← Actions for “\(row.title)”")
+                self.rebuildDisplayEntries()
                 self.tableView.reloadData()
-                if !self.actions.isEmpty {
-                    self.tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-                }
+                self.selectFirstSelectableRow()
                 self.updateFooterAndPreview()
             }
         }
@@ -847,10 +1446,15 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
     private func closeActionsMode() {
         inActionsMode = false
         actionTarget = nil
+        showNormalTabBar()
+        updateWidgetsUI()
         searchField.stringValue = savedQueryBeforeActions
+        rebuildDisplayEntries()
         tableView.reloadData()
-        if savedSelectionBeforeActions < rows.count {
+        if savedSelectionBeforeActions < displayEntries.count && isSelectableEntry(savedSelectionBeforeActions) {
             tableView.selectRowIndexes(IndexSet(integer: savedSelectionBeforeActions), byExtendingSelection: false)
+        } else {
+            selectFirstSelectableRow()
         }
         setPreviewVisible(previewOpen || (isClipboardScope && !rows.isEmpty))
         updateFooterAndPreview()
@@ -876,7 +1480,7 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
         let mods = ev.modifierFlags.intersection([.command, .control, .option, .shift])
         let code = ev.keyCode
 
-        // Esc: back one level at a time (actions -> preview -> clear query -> hide)
+        // Esc: walk back one level at a time
         if code == UInt16(kVK_Escape) {
             if inActionsMode {
                 closeActionsMode()
@@ -886,28 +1490,54 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
             } else if !searchField.stringValue.isEmpty {
                 searchField.stringValue = ""
                 runQuery("")
+            } else if activeTabIndex != 0 {
+                selectTab(index: 0)
             } else {
                 hidePanel(restoreFocus: true)
             }
             return true
         }
 
-        // Up / Down navigation
+        // Tab switching: ⌘← / ⌘→ or ⌃Tab / ⌃⇧Tab
+        if !inActionsMode {
+            if mods == .command && code == UInt16(kVK_LeftArrow) {
+                selectTab(index: activeTabIndex - 1)
+                return true
+            }
+            if mods == .command && code == UInt16(kVK_RightArrow) {
+                selectTab(index: activeTabIndex + 1)
+                return true
+            }
+            if code == UInt16(kVK_Tab) && mods == .control {
+                selectTab(index: activeTabIndex + 1)
+                return true
+            }
+            if code == UInt16(kVK_Tab) && mods == [.control, .shift] {
+                selectTab(index: activeTabIndex - 1)
+                return true
+            }
+        }
+
+        // Up / Down navigation (skips non-selectable section headers)
         if code == UInt16(kVK_DownArrow) || (mods == .control && (ev.charactersIgnoringModifiers == "n" || ev.charactersIgnoringModifiers == "j")) {
             moveSelection(delta: 1)
             return true
         }
-        if code == UInt16(kVK_UpArrow) {
+        if code == UInt16(kVK_UpArrow) || (mods == .control && ev.charactersIgnoringModifiers == "p" && inActionsMode) {
             moveSelection(delta: -1)
             return true
         }
 
-        // Tab completion
+        // Tab completion (or cycle tab if no completion)
         if code == UInt16(kVK_Tab) && !inActionsMode {
             if let comp = currentRow()?.completeQuery, !comp.isEmpty {
                 searchField.stringValue = comp
                 moveCaretToEnd()
                 runQuery(comp)
+            } else if mods == .shift {
+                selectTab(index: activeTabIndex - 1)
+            } else {
+                selectTab(index: activeTabIndex + 1)
             }
             return true
         }
@@ -936,7 +1566,26 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
             return true
         }
 
-        // ⌘1..⌘9: instant 1-keystroke jump & run
+        // ⌘+ / ⌘- / ⌘0: Interface Size scaling (Compact / Default / Large)
+        if mods == .command {
+            if ev.charactersIgnoringModifiers == "=" || ev.charactersIgnoringModifiers == "+" {
+                uiScale = min(2, uiScale + 1)
+                applyInterfaceScale(announce: true)
+                return true
+            }
+            if ev.charactersIgnoringModifiers == "-" {
+                uiScale = max(0, uiScale - 1)
+                applyInterfaceScale(announce: true)
+                return true
+            }
+            if ev.charactersIgnoringModifiers == "0" {
+                uiScale = 1
+                applyInterfaceScale(announce: true)
+                return true
+            }
+        }
+
+        // ⌘1..⌘9: instant jump & execute on the Nth actionable item
         if mods == .command, !inActionsMode, let ch = ev.charactersIgnoringModifiers, let digit = Int(ch), digit >= 1 && digit <= 9 {
             let idx = digit - 1
             if idx < rows.count {
@@ -945,8 +1594,8 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
             return true
         }
 
-        // Left / Right arrows in Actions mode, Settings, or empty Home
-        if code == UInt16(kVK_LeftArrow) {
+        // Left / Right arrows in Actions mode, Settings, or empty search
+        if code == UInt16(kVK_LeftArrow) && mods.isEmpty {
             if inActionsMode {
                 closeActionsMode()
                 return true
@@ -956,7 +1605,7 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
                 return true
             }
         }
-        if code == UInt16(kVK_RightArrow) {
+        if code == UInt16(kVK_RightArrow) && mods.isEmpty {
             if !inActionsMode && isSettingsScope, let row = currentRow(), row.kind == "setting" {
                 execute(row: row, mode: "setting_right")
                 return true
@@ -970,9 +1619,8 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
         // Enter & Enter chords
         if code == UInt16(kVK_Return) || code == UInt16(kVK_ANSI_KeypadEnter) {
             if inActionsMode {
-                let idx = tableView.selectedRow
-                if let target = actionTarget, idx >= 0, idx < actions.count {
-                    execute(row: target, mode: "action", actionId: actions[idx].id)
+                if let target = actionTarget, let act = currentAction() {
+                    execute(row: target, mode: "action", actionId: act.id)
                 }
                 return true
             }
@@ -993,39 +1641,84 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func moveSelection(delta: Int) {
-        let count = inActionsMode ? actions.count : rows.count
-        guard count > 0 else { return }
-        let cur = tableView.selectedRow
-        let next = max(0, min(count - 1, cur + delta))
-        tableView.selectRowIndexes(IndexSet(integer: next), byExtendingSelection: false)
-        tableView.scrollRowToVisible(next)
-        updateFooterAndPreview()
+        guard !displayEntries.isEmpty else { return }
+        var idx = tableView.selectedRow
+        if idx < 0 { idx = delta > 0 ? -1 : displayEntries.count }
+        while true {
+            idx += delta
+            if idx < 0 || idx >= displayEntries.count { return }
+            if isSelectableEntry(idx) {
+                tableView.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+                tableView.scrollRowToVisible(idx)
+                updateFooterAndPreview()
+                return
+            }
+        }
     }
 
     // MARK: - NSTextFieldDelegate & NSTableView
 
     func controlTextDidChange(_ obj: Notification) {
-        if inActionsMode { inActionsMode = false }
+        if inActionsMode {
+            inActionsMode = false
+            showNormalTabBar()
+        }
         runQuery(searchField.stringValue)
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int {
-        inActionsMode ? actions.count : rows.count
+        displayEntries.count
+    }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        RoundedSelectionRowView()
+    }
+
+    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+        isSelectableEntry(row)
+    }
+
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        let rowH: CGFloat = uiScale == 0 ? 42 : (uiScale == 2 ? 54 : 48)
+        guard row < displayEntries.count else { return rowH }
+        switch displayEntries[row] {
+        case .section: return 26
+        case .row: return rowH
+        case .action: return rowH - 4
+        }
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        let id = NSUserInterfaceItemIdentifier("RowCell")
-        let cell = (tableView.makeView(withIdentifier: id, owner: self) as? RowCellView) ?? {
-            let v = RowCellView(frame: .zero)
-            v.identifier = id
-            return v
-        }()
-        if inActionsMode, row < actions.count {
-            cell.configureAction(actions[row])
-        } else if row < rows.count {
-            cell.configure(row: rows[row], index: row)
+        guard row < displayEntries.count else { return nil }
+        switch displayEntries[row] {
+        case .section(let title):
+            let id = NSUserInterfaceItemIdentifier("SectionCell")
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? SectionHeaderCellView) ?? {
+                let v = SectionHeaderCellView(frame: .zero)
+                v.identifier = id
+                return v
+            }()
+            cell.configure(title)
+            return cell
+        case .row(let model, let actionIdx):
+            let id = NSUserInterfaceItemIdentifier("RowCell")
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? RowCellView) ?? {
+                let v = RowCellView(frame: .zero)
+                v.identifier = id
+                return v
+            }()
+            cell.configure(row: model, actionIndex: actionIdx)
+            return cell
+        case .action(let act):
+            let id = NSUserInterfaceItemIdentifier("RowCell")
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? RowCellView) ?? {
+                let v = RowCellView(frame: .zero)
+                v.identifier = id
+                return v
+            }()
+            cell.configureAction(act)
+            return cell
         }
-        return cell
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
@@ -1034,9 +1727,8 @@ final class PreludePanelController: NSObject, NSApplicationDelegate, NSWindowDel
 
     @objc func onDoubleClick() {
         if inActionsMode {
-            let idx = tableView.selectedRow
-            if let target = actionTarget, idx >= 0, idx < actions.count {
-                execute(row: target, mode: "action", actionId: actions[idx].id)
+            if let target = actionTarget, let act = currentAction() {
+                execute(row: target, mode: "action", actionId: act.id)
             }
         } else if let row = currentRow() {
             execute(row: row, mode: "enter")

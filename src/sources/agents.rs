@@ -1030,26 +1030,27 @@ pub fn evidence_lines(evidence: &ConfigEvidence) -> Vec<String> {
 /// again: this is a tally of the three sources above it, and computing them
 /// a second time to count them made a summary cost more than the thing it
 /// summarises.
-pub fn summary(skills: &[Item], sessions: &[Item], runs: &[Item]) -> Vec<Item> {
+pub fn summary(skills: &[Item], mcps: &[Item], sessions: &[Item], runs: &[Item]) -> Vec<Item> {
     use std::collections::BTreeMap;
-    let mut per: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut per: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
     let mut tally = |it: &Item| {
         for a in it.get("agent").split(',').map(str::trim).filter(|s| !s.is_empty()) {
             let e = per.entry(a.to_string()).or_default();
             match it.kind {
                 Kind::Skill => e.0 += 1,
-                Kind::Session => e.1 += 1,
+                Kind::Mcp => e.1 += 1,
+                Kind::Session => e.2 += 1,
                 _ => {}
             }
         }
     };
-    for it in skills.iter().chain(sessions) {
+    for it in skills.iter().chain(mcps).chain(sessions) {
         tally(it);
     }
     crate::agent::installed()
         .into_iter()
         .map(|name| {
-            let (sk, se) = per.get(name).copied().unwrap_or_default();
+            let (sk, mc, se) = per.get(name).copied().unwrap_or_default();
             let own_runs: Vec<&Item> = runs.iter().filter(|run| run.get("agent") == name).collect();
             let waiting = own_runs.iter().filter(|run| run.get("state") == "waiting").count();
             let projects: Vec<&str> = own_runs
@@ -1072,10 +1073,16 @@ pub fn summary(skills: &[Item], sessions: &[Item], runs: &[Item]) -> Vec<Item> {
             let settings = spec.map(crate::agent::Spec::settings_path)
                 .map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
             let operations = spec.map(crate::agent::Spec::operation_labels).unwrap_or_default();
+            let activity_rank = (own_runs.len() as f64) * 500.0
+                + (se.min(200) as f64) * 2.0
+                + (mc as f64) * 20.0
+                + (sk as f64) * 4.0;
             let item = Item::new(name, Kind::Agent)
+                .rank(activity_rank)
                 .title(name)
                 .fields([
                     format!("{sk} {}", if sk == 1 { "skill" } else { "skills" }),
+                    format!("{mc} mcp"),
                     format!("{se} {}", if se == 1 { "session" } else { "sessions" }),
                 ])
                 .put("agent", name)
@@ -1084,6 +1091,9 @@ pub fn summary(skills: &[Item], sessions: &[Item], runs: &[Item]) -> Vec<Item> {
                 .put("executable", executable)
                 .put("settings", settings)
                 .put("operations", operations.join(", "))
+                .put("skill_count", sk.to_string())
+                .put("mcp_count", mc.to_string())
+                .put("session_count", se.to_string())
                 .put("run_count", own_runs.len().to_string())
                 .put("waiting_count", waiting.to_string())
                 .put("projects", serde_json::to_string(&projects).unwrap_or_default())

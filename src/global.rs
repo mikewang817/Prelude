@@ -521,6 +521,63 @@ fn open_in_rex(directory: &Path) -> bool {
     ok
 }
 
+/// Launch an interactive agent CLI in a new terminal tab (preferring Superlogical Rex
+/// via IPC with zero TCC prompts; otherwise opening the user's terminal with the
+/// command ready on the clipboard).
+pub fn open_command_in_terminal(cmd: &str, cwd: Option<&Path>) -> Result<String, String> {
+    let dir = cwd
+        .filter(|p| p.is_dir())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(launch_directory);
+    let dir_s = dir.to_string_lossy().into_owned();
+
+    if let Some(rex) = crate::exec::which("rex") {
+        let rex_s = rex.to_string_lossy().into_owned();
+        let session = std::env::var("REX_SESSION")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let out = crate::exec::run(&[&rex_s, "ls", "--json"], Duration::from_secs(2));
+                let v: serde_json::Value = serde_json::from_str(&out).ok()?;
+                let arr = v.as_array().or_else(|| v.get("sessions")?.as_array())?;
+                arr.first()?
+                    .get("session_id")
+                    .or_else(|| arr.first()?.get("id"))
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string)
+            });
+        let ok = match session {
+            Some(sid) => Command::new(&rex)
+                .args(["run", "-s", &sid, "-c", &dir_s, "--", cmd])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success()),
+            None => Command::new(&rex)
+                .args(["new", cmd, "-c", &dir_s, "--", cmd])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success()),
+        };
+        if ok {
+            let _ = Command::new("/usr/bin/open")
+                .args(["-a", "Rex"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            return Ok(format!("started {cmd} in Rex"));
+        }
+    }
+
+    crate::ui::copy(cmd);
+    let _ = open_directory(&dir);
+    Ok(format!("copied `{cmd}` and opened terminal"))
+}
+
 /// Ask each ordinary Ghostty for a tab, and stop at the first that answers.
 ///
 /// False means there was nobody to ask, or nobody who could — never that the

@@ -432,6 +432,34 @@ pub fn text(it: &Item) -> String {
                 out.push(it.get("desc").to_string());
             }
         }
+        Kind::Mcp => {
+            kv(&mut out, "agents", it.get("agent"));
+            kv(&mut out, "scope", it.get("scope"));
+            kv(&mut out, "transport", it.get("transport"));
+            kv(
+                &mut out,
+                "status",
+                if it.get("enabled") == "false" { "disabled" } else { "enabled" },
+            );
+            kv(&mut out, "target", it.get("target"));
+            if !it.get("env_keys").is_empty() {
+                let masked: Vec<String> = it
+                    .get("env_keys")
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|k| format!("{k}=•••"))
+                    .collect();
+                kv(&mut out, "env", &masked.join(", "));
+            }
+            kv(&mut out, "config", &tilde(it.get("path")));
+            let snippet = crate::sources::mcp::portable_snippet(it);
+            if !snippet.is_empty() {
+                out.push(String::new());
+                out.push(format!("{DIM}portable snippet (redacted){RESET}"));
+                out.extend(snippet.lines().map(str::to_string));
+            }
+        }
         Kind::Proc => {
             kv(&mut out, "pid", it.get("pid"));
             kv(&mut out, "cpu", &format!("{}%", it.get("cpu")));
@@ -591,6 +619,51 @@ pub fn text(it: &Item) -> String {
             kv(&mut out, "image", it.get("image"));
         }
         Kind::Ssh => kv(&mut out, "host", it.get("host")),
+        Kind::Calc if !it.get("swatch").is_empty() => {
+            kv(&mut out, "HEX", it.get("color_hex"));
+            kv(&mut out, "RGB", it.get("color_rgb"));
+            kv(&mut out, "HSL", it.get("color_hsl"));
+            kv(&mut out, "OKLCH", it.get("color_oklch"));
+        }
+        Kind::Calc if it.get("stats") == "true" => {
+            let data = crate::stats::summary_json();
+            kv(&mut out, "launches", &data["total_launches"].to_string());
+            kv(&mut out, "unique items", &data["unique_commands"].to_string());
+            kv(
+                &mut out,
+                "agents",
+                &format!(
+                    "{} installed · {} running",
+                    data["installed_agents"].as_array().map(Vec::len).unwrap_or(0),
+                    data["running_agents"].as_u64().unwrap_or(0),
+                ),
+            );
+            kv(
+                &mut out,
+                "skills",
+                &format!(
+                    "{} total · {} shared",
+                    data["skills"].as_u64().unwrap_or(0),
+                    data["shared_skills"].as_u64().unwrap_or(0),
+                ),
+            );
+            kv(&mut out, "mcp servers", &data["mcp_servers"].to_string());
+            kv(&mut out, "sessions", &data["sessions"].to_string());
+            kv(&mut out, "clipboard", &data["clipboard_items"].to_string());
+            if let Some(top) = data["top_used"].as_array() {
+                if !top.is_empty() {
+                    out.push(String::new());
+                    out.push(format!("{DIM}most used{RESET}"));
+                    for entry in top.iter().take(6) {
+                        out.push(format!(
+                            "{:>4}×  {}",
+                            entry["count"].as_u64().unwrap_or(0),
+                            entry["cmd"].as_str().unwrap_or(""),
+                        ));
+                    }
+                }
+            }
+        }
         Kind::Script | Kind::Git | Kind::History | Kind::Path | Kind::Sys
         | Kind::Calc | Kind::Translate => {
             if !it.subtitle.is_empty() {

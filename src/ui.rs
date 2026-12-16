@@ -857,7 +857,7 @@ pub fn object_of(item: &Item) -> Option<(&str, bool)> {
         // person calls it the application. Finder agrees with the person:
         // revealing it selects the bundle, and a terminal belongs beside it in
         // `/Applications` rather than inside its `Contents`.
-        Kind::File | Kind::Config | Kind::App => (field("path")?, false),
+        Kind::File | Kind::Config | Kind::App | Kind::Mcp => (field("path")?, false),
         // A conversation's object is the native file the agent wrote, which is
         // what `^K`'s `Reveal native session file` already points at.
         Kind::Session => (field("file")?, false),

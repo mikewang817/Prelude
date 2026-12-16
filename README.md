@@ -7,7 +7,8 @@
 Inspired by [Superlogical's Rex](https://superlogical.com) client–server design, Prelude separates the hot indexing engine from every UI surface:
 
 - **`prelude server`** — a lightweight persistent Rust daemon listening on `~/.local/share/prelude/server.sock`. It keeps your entire catalogue and file/folder index hot in RAM (using a cache-friendly 64-bit ASCII character-bitmask index), answering queries over a persistent Unix socket in **0.13–0.25 ms** with zero per-keystroke process forks.
-- **`PreludePanel.app`** — a native macOS Swift AppKit floating HUD (`NSPanel`) compiled locally with `swiftc`. It connects to `prelude server` over the Unix socket, renders Retina clipboard images natively, and registers `Cmd+Shift+Space` via Carbon `RegisterEventHotKey` — requiring **no Ghostty installation and no Accessibility permissions**.
+- **`PreludePanel.app`** — a native macOS Swift AppKit floating HUD (`NSPanel`) compiled locally with `swiftc`. It connects to `prelude server` over the Unix socket, displays **Live Home Widgets** & **7 dedicated mode tabs** (`Home`, `Agents`, `Skills`, `MCP`, `Sessions`, `Files`, `Clipboard`), renders live color swatches and Retina clipboard images natively, scales UI size (`⌘-` / `⌘0` / `⌘+`), and registers `Cmd+Shift+Space` via Carbon `RegisterEventHotKey` — requiring **no Ghostty installation and no Accessibility permissions**.
+- **Built-in Local MCP Server (`prelude mcp serve`)** — exposes Prelude's hot local search index, agents, skills, MCP inventory, sessions, clipboard, and stats to Claude Code, Codex, Cursor, and Gemini over standard stdio JSON-RPC 2.0 (`prelude mcp install claude|codex|cursor|gemini`).
 - **Terminal & CLI clients** — `Ctrl+R` in zsh works inside any terminal (Rex, iTerm2, Ghostty, WezTerm, Kitty, Warp, Terminal.app), and `prelude query <text> --json` exposes the same sub-millisecond in-memory search to scripts and coding agents.
 
 ## Use any skill, in the agent you already have open
@@ -78,22 +79,40 @@ lost `Sources/App.swift`, collapsed to a third of the length, or opened with
 there is nothing left to compare it against. `prelude rewrite` is the same
 engine at a shell, and reads stdin.
 
+## First-class Agent, Skill & MCP Control Center
+
+Switch tabs with **`⌘←` / `⌘→`** (or click) across **Home**, **Agents**, **Skills**, **MCP**, **Sessions**, **Files**, and **Clipboard**:
+
+- **Live Home Widgets**: Glanceable cards right above Home showing running agents, saved sessions, skills/MCP counts, and latest clipboard item — click any card to jump straight in.
+- **MCP Server Discovery & Management (`mcp:`)**: Zero-subprocess discovery across Claude Code (global + per-project), Codex (`config.toml`), Cursor, Gemini, Antigravity, Kimi, Copilot, OpenCode, and project `.mcp.json` with strict secret redaction (`env` keys only, never values). Press `Enter` to open the config file, `⌘P` for a portable redacted JSON snippet, or `⌘K` to copy redacted JSON or toggle enabled state in Codex.
+- **Prelude as a Local MCP Server**: Let any AI agent query your local Prelude instance directly:
+  ```sh
+  prelude mcp install claude          # or codex / cursor / gemini
+  prelude mcp list                    # inspect all configured MCP servers
+  prelude mcp import mcp.json --to codex  # migrate MCP configs between agents
+  ```
+- **Cross-Agent Skill Sharing**: `skill:agent:claude` filters by agent, and `⌘K` → **Share with all agents** symlinks any agent-specific skill into `~/.agents/skills/` cleanly without duplicating files.
+
 ## Built-in speed & everyday tools
 
-- **Instant file & folder search (`f:`, `dir:`)**: Indexed in under a second with build/dependency noise (`node_modules`, `.git`, `target`, `.venv`, etc.) automatically excluded.
+- **Instant file, folder & content search (`f:`, `dir:`, `in:`)**: Indexed in under a second with build/dependency noise (`node_modules`, `.git`, `target`, `.venv`, etc.) automatically excluded, plus typo-tolerant root search (`cluade` → `claude`) and bounded full-text document search (`in:<text>` or `f:in:<text>`).
   - `Cmd+Enter` / `Ctrl+Enter`: Reveal in Finder
   - `Cmd+Shift+Enter` / `Ctrl+Shift+Enter`: Open folder in your terminal — terminal-agnostic, auto-detecting **Rex** (`rex run`/`rex new`), Ghostty, iTerm2, WezTerm, Kitty, Warp, Alacritty, or macOS Terminal (override with `PRELUDE_TERMINAL`)
   - `Cmd+Option+Enter` / `Ctrl+Option+Enter`: Copy exact absolute path
 - **Clipboard history (`c:`)**: Text, files, and screenshots with an automatic native Retina preview pane.
-- **Zero-subprocess calculator, units, bases & utilities**:
-  - Math: `2^10 + sqrt(144)`, `15% of 240`, `200 + 15%`, `1,200 × 3`
+- **Zero-subprocess calculator, colors, units, bases & utilities**:
+  - Math & quick sums: `2^10 + sqrt(144)`, `15% of 240`, `200 + 15%`, `$39.42 $2,035.24`, `12.5 8.5 4`
+  - **Color Converter with live swatch**: `#38bdf8`, `rgb(255, 107, 107)`, `hsl(199, 93%, 60%)` → instant HEX / RGB / HSL / OKLCH (`⌘K` copies any format)
   - Units & currency: `10kg to lb`, `100c to f`, `1gb to mb`, `100 usd to cny`
   - Bases: `0xff`, `0b101010`, `255 to hex`, `0xff to bin`
-  - Dates & tools: `now`, `today`, `utc`, `timestamp`, `now + 3d`, `uuid`, `en: 你好` / `zh: hello`
+  - Dates & tools: `now`, `today`, `tomorrow`, `wed 5pm`, `tom 7am`, `in 45m`, `next monday`, `utc`, `timestamp`, `uuid`, `stats`, `en: 你好` / `zh: hello`
+- **Interface Size Scaling**: Press `⌘-` / `⌘0` / `⌘+` inside the panel to switch between Compact, Default, and Large.
+- **Local Activity Stats (`prelude stats` / `stats`)**: 100% local, zero-telemetry summary of launches, most-used commands, agents, skills, MCP servers, and sessions.
 - **Scriptable server CLI**:
   ```sh
   prelude query "f: prelude" --json   # sub-millisecond structured query
   prelude server status               # check hot in-memory server
+  prelude stats                       # local productivity summary
   prelude global open                 # summon the floating panel from CLI
   ```
 - **Everything else**: Apps (`app:`), shell history (`h:` or `Ctrl+R`), listening ports (`port:`), processes (`proc:`), SSH hosts (`ssh:`), snippets (`snip:`), quicklinks (`ql:`), live settings (`set:` with `←`/`→`), and `:` to list every scope.
