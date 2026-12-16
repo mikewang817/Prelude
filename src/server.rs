@@ -840,6 +840,25 @@ fn handle_exec(
         Default_::Act(Verb::Answer) => {
             json!({"ok": true, "close": false, "message": "press ⌘K to answer “go ahead” or “no”"})
         }
+        Default_::Act(Verb::Rewrite) => {
+            let (source, cfg) = crate::rewrite::for_item(item);
+            match crate::rewrite::rewrite(&source, &cfg) {
+                Ok(out) => {
+                    crate::ui::copy(&out.text);
+                    if out.warnings.is_empty() {
+                        json!({"ok": true, "close": true, "copied": out.text})
+                    } else {
+                        json!({
+                            "ok": true,
+                            "close": false,
+                            "copied": out.text,
+                            "message": format!("copied · check it: {}", out.warnings.join("; "))
+                        })
+                    }
+                }
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
         Default_::Act(Verb::Inspect) => {
             json!({"ok": true, "close": false, "message": "press ⌘P to inspect"})
         }
