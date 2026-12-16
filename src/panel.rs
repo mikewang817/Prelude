@@ -30,12 +30,14 @@ use std::time::{Duration, Instant};
 /// code, which Prelude passes through.
 const DISMISSED: i32 = 130;
 
-/// How long a confirmation stays on the panel before it closes.
+/// How long a refusal or notice stays on the panel before continuing.
 ///
-/// Long enough to read four words, short enough that it is not a step in the
-/// way of the paste. The panel has to close either way — nothing else took
-/// focus, so it is still covering whatever you wanted to paste into.
+/// Normal clipboard handoffs (`INSERT` / `RUN`) close **immediately** so the
+/// panel gets out of the way for `⌘V` with zero artificial delay. Only
+/// notices that need to be read — an error refusal (`MSG`) or an updater
+/// handoff (`CLOSE`) — pause briefly.
 const CONFIRM: Duration = Duration::from_millis(1200);
+const CLOSE_CONFIRM: Duration = Duration::from_millis(300);
 
 /// What the loop should do after one run of the launcher.
 #[derive(Debug, PartialEq, Eq)]
@@ -94,15 +96,13 @@ fn once() -> (i32, After) {
         // panel parent loaded from an older release remains compatible.
         "INSERT" | "RUN" => {
             crate::ui::copy(payload);
-            println!("copied: {}", crate::width::flatten(payload));
-            std::thread::sleep(CONFIRM);
             (code, After::Close)
         }
         // Said by an action that has made this panel's binary obsolete. The
         // surface goes away and the next press rebuilds it from disk.
         "CLOSE" => {
             println!("prelude: {payload}");
-            std::thread::sleep(CONFIRM);
+            std::thread::sleep(CLOSE_CONFIRM);
             (code, After::Close)
         }
         "MSG" => {

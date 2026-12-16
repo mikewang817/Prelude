@@ -965,8 +965,13 @@ Sessions are on the home now, which they never were before. An ordinary query
 searches all of that plus Search commands and fixed Quicklinks —
 never the thousands of history entries, clipboard rows and
 `$PATH` commands underneath. Ordinary queries now mix in at most ten local
-file/folder name matches; exact `f` shows one Files & Folders command and `f:`
-opens the longer result set. `:` lists every scope, and clearing restores the home.
+file/folder name matches. An exact scope name (`f`, `app`) puts that scope
+command first through `scope_with_neighbours` and keeps the catalogue, mixins
+and web fallback underneath — `app` is also the name of a folder in most home
+directories, and one keystroke must not delete every other candidate; `f:`
+opens the longer result set. The index includes each search root itself, so
+`~/App` is findable by the name that names it, not only through its children.
+`:` lists every scope, and clearing restores the home.
 
 **Conversations are in root search, and the cap that kept them out is gone.**
 Fifteen went into the catalogue and `root_items` excluded the kind, so the

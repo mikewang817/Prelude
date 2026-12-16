@@ -247,6 +247,17 @@ pub fn skills_with(sessions: &[Item]) -> Vec<Item> {
     }
     let names: Vec<String> = merged.keys().cloned().collect();
     let usage = super::sessions::skill_usage(&names, sessions);
+    // Probe which agent root parents exist on disk ONCE instead of per skill
+    // (45 stat calls once vs 45 * N skills).
+    let present_agents: Vec<&'static str> = {
+        let mut seen = Vec::new();
+        for (dir, agent) in skill_dirs() {
+            if dir.parent().is_some_and(|p| p.exists()) && !seen.contains(&agent) {
+                seen.push(agent);
+            }
+        }
+        seen
+    };
     merged
         .into_iter()
         .map(|(name, rec)| {
@@ -257,7 +268,11 @@ pub fn skills_with(sessions: &[Item]) -> Vec<Item> {
                 format!("used {times}× · {}", super::user::ago(last))
             };
             let agents = rec.agents.join(", ");
-            let missing = missing_agents(&agents);
+            let missing: Vec<&'static str> = present_agents
+                .iter()
+                .copied()
+                .filter(|agent| !rec.agents.contains(agent))
+                .collect();
             let unique: std::collections::BTreeSet<&str> = rec.copy_info.iter()
                 .map(|copy| copy.fingerprint.as_str())
                 .filter(|hash| !hash.is_empty())
@@ -266,16 +281,13 @@ pub fn skills_with(sessions: &[Item]) -> Vec<Item> {
             // Quick Look matrix and `doctor skills` must not each hold their
             // own idea of what "identical" means.
             let integrity = crate::capability::integrity(&rec.copy_info);
-            let mut notes = Vec::new();
-            if integrity == "divergent" {
-                notes.push("divergent copies".to_string());
+            let status = if integrity == "divergent" {
+                format!("{used} · divergent copies")
             } else if integrity == "private-unknown" {
-                notes.push("private lines omitted".to_string());
-            }
-            if !missing.is_empty() {
-                notes.push(format!("missing: {}", missing.join(", ")));
-            }
-            let gap = notes.join(" · ");
+                format!("{used} · private lines omitted")
+            } else {
+                used
+            };
             let fingerprint = if unique.len() == 1 {
                 unique.iter().next().copied().unwrap_or("")
             } else {
@@ -284,10 +296,14 @@ pub fn skills_with(sessions: &[Item]) -> Vec<Item> {
             let source_sensitive = rec.copy_info.iter()
                 .find(|copy| copy.dir == rec.dir)
                 .is_some_and(|copy| copy.sensitive_files > 0);
+            // Portable invocation means any skill works from any agent without
+            // copying it across roots. Keep `missing` in `data` for control
+            // snapshots and diagnostics, but keep displayed columns clean so
+            // the skill's description stays visible on Home and in search.
             Item::new(format!("/{name}"), Kind::Skill)
                 .rank(usage_rank(times, last))
                 .title(&name)
-                .fields([agents.clone(), used, gap, rec.desc.clone()])
+                .fields([agents.clone(), status, rec.desc.clone()])
                 .put("missing", missing.join(","))
                 .put("name", &name)
                 .put("agent", agents)
@@ -484,12 +500,22 @@ pub(crate) fn parse_front(text: &str) -> Front {
             front.name = Some(v.trim().trim_matches(['\'', '"']).to_string());
             in_desc = false;
         } else if let Some(v) = line.strip_prefix("description:") {
-            front.desc = Some(v.trim().trim_matches(['\'', '"']).to_string());
+            let trimmed = v.trim().trim_matches(['\'', '"']);
+            // Handle YAML block scalar indicators (`>`, `>-`, `|`, `|-`) so
+            // folded descriptions don't render with a literal `>- ` prefix.
+            let initial = if matches!(trimmed, ">" | ">-" | ">+" | "|" | "|-" | "|+") {
+                String::new()
+            } else {
+                trimmed.to_string()
+            };
+            front.desc = Some(initial);
             in_desc = true;
         } else if in_desc && line.starts_with([' ', '\t']) {
             // folded continuation line
             if let Some(desc) = front.desc.as_mut() {
-                desc.push(' ');
+                if !desc.is_empty() {
+                    desc.push(' ');
+                }
                 desc.push_str(line.trim());
             }
         } else {
@@ -500,10 +526,14 @@ pub(crate) fn parse_front(text: &str) -> Front {
 }
 
 /// Pull name/description out of a SKILL.md YAML header, for display.
+///
+/// Bounded to the head of the file: YAML frontmatter lives in the first few
+/// hundred bytes, whereas a `SKILL.md` body can be tens of kilobytes.
 fn frontmatter(p: &std::path::Path, fallback: &str) -> (String, String) {
-    let Ok(text) = std::fs::read_to_string(p) else {
+    let Some(bytes) = paths::read_bounded(p, 4096) else {
         return (fallback.to_string(), String::new());
     };
+    let text = String::from_utf8_lossy(&bytes);
     let front = parse_front(&text);
     (
         front.name.unwrap_or_else(|| fallback.to_string()),
@@ -518,6 +548,7 @@ fn frontmatter(p: &std::path::Path, fallback: &str) -> (String, String) {
 /// knowing where a skill exists means the gaps are computable, and copying it
 /// across is a one-line action rather than a background sync daemon that
 /// resurrects things you deliberately deleted.
+#[allow(dead_code)]
 pub fn missing_agents(have: &str) -> Vec<&'static str> {
     let have: Vec<&str> = have.split(',').map(str::trim).collect();
     skill_dirs()
@@ -1044,8 +1075,8 @@ pub fn summary(skills: &[Item], sessions: &[Item], runs: &[Item]) -> Vec<Item> {
             let item = Item::new(name, Kind::Agent)
                 .title(name)
                 .fields([
-                    format!("{sk} skills"),
-                    format!("{se} sessions"),
+                    format!("{sk} {}", if sk == 1 { "skill" } else { "skills" }),
+                    format!("{se} {}", if se == 1 { "session" } else { "sessions" }),
                 ])
                 .put("agent", name)
                 .put("agent_id", name)

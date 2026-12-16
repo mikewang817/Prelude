@@ -956,7 +956,8 @@ pub fn live_with_sessions(sessions: &[Item]) -> Vec<Item> {
             };
             let addr = format!("pid {}", it.get("pid"));
             let subject = it.get("subject").to_string();
-            it.fields = vec![project.clone(), state.label(silent), addr.clone(), subject];
+            let project_display = if project.is_empty() { "—".to_string() } else { project.clone() };
+            it.fields = vec![project_display, state.label(silent), addr.clone(), subject];
             // `finish` dedupes on (kind, cmd), so this must differ per run or
             // two agents in the same project collapse into one row — which is
             // precisely the case this source exists for. The pid is what makes

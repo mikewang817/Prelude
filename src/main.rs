@@ -29,6 +29,7 @@ mod link;
 mod minitoml;
 mod openwith;
 mod panel;
+mod panel_app;
 mod paths;
 mod preview;
 mod probe;
@@ -36,6 +37,7 @@ mod refresh;
 mod render;
 mod runhere;
 mod secrets;
+mod server;
 mod settings;
 mod sources;
 mod translate_build;
@@ -134,6 +136,21 @@ fn main() -> ExitCode {
         ["control", "--json"] => control::list(true),
 
         ["global", rest @ ..] => global::dispatch(rest),
+        ["server", rest @ ..] => server::dispatch(rest),
+        ["query", rest @ ..] => server::cli_query(rest),
+        ["panel", rest @ ..] => match rest {
+            ["build"] => match panel_app::ensure_built(true) {
+                Ok(p) => { println!("built {}", p.display()); 0 }
+                Err(e) => { eprintln!("prelude panel: {e}"); 1 }
+            },
+            ["open"] => global::dispatch(&["open"]),
+            ["restart"] => match global::restart_panel() {
+                Ok(m) => { println!("{m}"); 0 }
+                Err(e) => { eprintln!("prelude panel: {e}"); 1 }
+            },
+            [] | ["status"] => global::dispatch(&["status"]),
+            _ => { eprintln!("usage: prelude panel [build|open|restart|status]"); 2 }
+        },
 
         // The agent-facing verbs. These are what an agent runs from its own
         // shell, so each one is a plain word with the text last: an agent
@@ -620,18 +637,49 @@ fn setting_key_action(
 /// `cols` is passed in rather than measured: fzf runs this with stdout on a
 /// pipe, so a measurement would fall back to a default and the computed rows
 /// would drift ten columns out of step with the static ones.
+fn read_json_items(path: &std::path::Path) -> Option<Vec<item::Item>> {
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn load_static_items(q: &str) -> Vec<item::Item> {
+    use compute::StaticNeed;
+    let cache = paths::cache();
+    match compute::static_need(q) {
+        StaticNeed::None => Vec::new(),
+        StaticNeed::RootMixins => read_json_items(&cache.join("root-mixins.json"))
+            .or_else(|| read_json_items(&cache.join("search-items.json")))
+            .unwrap_or_default(),
+        StaticNeed::Files => read_json_items(&cache.join("files.json"))
+            .or_else(|| read_json_items(&cache.join("root-mixins.json")))
+            .or_else(|| read_json_items(&cache.join("search-items.json")))
+            .unwrap_or_default(),
+        StaticNeed::Dirs => read_json_items(&cache.join("dirs.json"))
+            .or_else(|| read_json_items(&cache.join("search-items.json")))
+            .unwrap_or_default(),
+        StaticNeed::Ports => read_json_items(&cache.join("ports.json"))
+            .or_else(|| read_json_items(&cache.join("search-items.json")))
+            .unwrap_or_default(),
+        StaticNeed::Procs => read_json_items(&cache.join("procs.json"))
+            .or_else(|| read_json_items(&cache.join("search-items.json")))
+            .unwrap_or_default(),
+        StaticNeed::Containers => read_json_items(&cache.join("containers.json"))
+            .or_else(|| read_json_items(&cache.join("search-items.json")))
+            .unwrap_or_default(),
+        StaticNeed::Full => read_json_items(&cache.join("search-items.json")).unwrap_or_default(),
+    }
+}
+
 fn dynamic(q: &str, path: &str, cols: usize, tw: Option<usize>) -> i32 {
-    let static_items: Vec<item::Item> = if compute::needs_static_items(q) {
-        std::fs::read_to_string(paths::cache().join("search-items.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let static_items = load_static_items(q);
     let rows = compute::dynamic_rows_with(q, &static_items);
     let special = compute::is_special(q);
-    let (ordinary_apps, ordinary_files) = if special {
+    // An exact scope name is special — the catalogue arrives deduped through
+    // `scope_with_neighbours` — but it has not declared an intent the way a
+    // sum or a scope query has: "app" may be the Applications scope or the
+    // `~/App` folder, so the local mixins stay on screen under it.
+    let exact_scope = compute::exact_scope_command(q).is_some();
+    let (ordinary_apps, ordinary_files) = if special && !exact_scope {
         (Vec::new(), Vec::new())
     } else {
         (
@@ -659,6 +707,14 @@ fn dynamic(q: &str, path: &str, cols: usize, tw: Option<usize>) -> i32 {
     // a scope, an agent to start — the unrelated catalogue underneath is
     // noise. Show only what was asked for.
     if special {
+        // Same order as the ordinary path below: applications above files,
+        // both under the catalogue, the web underneath everything.
+        if !ordinary_apps.is_empty() {
+            println!("{}", render::render_general(&ordinary_apps, cols));
+        }
+        if !ordinary_files.is_empty() {
+            println!("{}", render::render_general(&ordinary_files, cols));
+        }
         web_search(q, cols, tw, false);
         return 0;
     }
@@ -770,7 +826,14 @@ fn bench_process(json: bool) -> i32 {
     let list = paths::cache().join("list.txt");
     let list = list.to_string_lossy().into_owned();
     // A gather has to have happened for the helpers to have a list to filter.
-    let _ = cache::gather();
+    let items = cache::gather();
+    let mixins: Vec<&item::Item> = items
+        .iter()
+        .filter(|it| matches!(it.kind, item::Kind::App | item::Kind::File))
+        .collect();
+    if let Ok(json) = serde_json::to_vec(&mixins) {
+        cache::write_if_changed(&paths::cache().join("root-mixins.json"), &json);
+    }
     let cases: Vec<(&str, Vec<&str>)> = vec![
         // Startup, gather and render, which is the whole of what a press pays
         // before anything is on screen.
@@ -831,6 +894,51 @@ fn bench_process(json: bool) -> i32 {
             if over { "OVER" } else { "OK" }
         );
     }
+    // Also benchmark live Prelude Server round-trips (persistent Unix socket,
+    // hot in-memory RAM index — what PreludePanel.app actually pays per key!).
+    if !json && server::ensure_running().is_ok() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        if let Ok(stream) = UnixStream::connect(server::socket_path()) {
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            if let Ok(mut writer) = stream.try_clone() {
+                let mut reader = BufReader::new(stream);
+                println!("\nprelude server (persistent Unix socket, hot RAM — 40 runs each):");
+                for (label, q) in [
+                    ("server  root query", "git"),
+                    ("server  s: scope", "s:prelude"),
+                    ("server  f: scope", "f:readme"),
+                    ("server  calc/unit", "10kg to lb"),
+                ] {
+                    let req = format!("{{\"op\":\"query\",\"q\":\"{q}\",\"limit\":60}}\n");
+                    let mut times = Vec::with_capacity(BENCH_RUNS);
+                    let mut line = String::new();
+                    for _ in 0..BENCH_RUNS {
+                        line.clear();
+                        let t = std::time::Instant::now();
+                        if writer.write_all(req.as_bytes()).is_ok()
+                            && writer.flush().is_ok()
+                            && reader.read_line(&mut line).is_ok()
+                        {
+                            times.push(t.elapsed().as_secs_f64() * 1000.0);
+                        }
+                    }
+                    if !times.is_empty() {
+                        times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                        let p50 = percentile(&times, 50.0);
+                        let p95 = percentile(&times, 95.0);
+                        println!(
+                            "  {label:<24} min {:5.3}ms  p50 {:5.3}ms  p95 {:5.3}ms  max {:5.3}ms",
+                            times[0],
+                            p50,
+                            p95,
+                            times[times.len() - 1]
+                        );
+                    }
+                }
+            }
+        }
+    }
     i32::from(over)
 }
 
@@ -876,6 +984,51 @@ fn bench(json: bool) -> i32 {
     }
     // A gate that always exits zero is a report, not a gate: CI cannot fail
     // on it and nobody notices a regression that only shows in the tail.
+    // Also benchmark live Prelude Server round-trips (persistent Unix socket,
+    // hot in-memory RAM index — what PreludePanel.app actually pays per key!).
+    if !json && server::ensure_running().is_ok() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        if let Ok(stream) = UnixStream::connect(server::socket_path()) {
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            if let Ok(mut writer) = stream.try_clone() {
+                let mut reader = BufReader::new(stream);
+                println!("\nprelude server (persistent Unix socket, hot RAM — 40 runs each):");
+                for (label, q) in [
+                    ("server  root query", "git"),
+                    ("server  s: scope", "s:prelude"),
+                    ("server  f: scope", "f:readme"),
+                    ("server  calc/unit", "10kg to lb"),
+                ] {
+                    let req = format!("{{\"op\":\"query\",\"q\":\"{q}\",\"limit\":60}}\n");
+                    let mut times = Vec::with_capacity(BENCH_RUNS);
+                    let mut line = String::new();
+                    for _ in 0..BENCH_RUNS {
+                        line.clear();
+                        let t = std::time::Instant::now();
+                        if writer.write_all(req.as_bytes()).is_ok()
+                            && writer.flush().is_ok()
+                            && reader.read_line(&mut line).is_ok()
+                        {
+                            times.push(t.elapsed().as_secs_f64() * 1000.0);
+                        }
+                    }
+                    if !times.is_empty() {
+                        times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                        let p50 = percentile(&times, 50.0);
+                        let p95 = percentile(&times, 95.0);
+                        println!(
+                            "  {label:<24} min {:5.3}ms  p50 {:5.3}ms  p95 {:5.3}ms  max {:5.3}ms",
+                            times[0],
+                            p50,
+                            p95,
+                            times[times.len() - 1]
+                        );
+                    }
+                }
+            }
+        }
+    }
     i32::from(over)
 }
 
@@ -1050,9 +1203,17 @@ mod tests {
         // still are not — those are what `h:`, `c:` and `cmd:` own.
         assert!(root.iter().any(|i| i.kind == Kind::Session));
         assert!(root.iter().all(|i| !matches!(i.kind, Kind::Path | Kind::Clip | Kind::History)));
+        // An exact scope name leads the list; it does not clear the room.
+        // The scope command is first, once — the catalogue copy is deduped —
+        // and everything else the letters still match follows it.
         let f = crate::compute::dynamic_rows_with("f", &all);
-        assert_eq!(f.len(), 1, "an exact scope alias must not open global fuzzy search");
         assert_eq!(f[0].get("completion"), "f:");
+        assert_eq!(
+            f.iter().filter(|it| it.get("completion") == "f:").count(),
+            1,
+            "the catalogue's copy of the scope command is deduped"
+        );
+        assert!(f.len() > 1, "completing a scope name must not delete the neighbours");
 
         assert_eq!(scope_query("c:"), Some((Scope::Clipboard, "")));
         assert_eq!(scope_query("H: git"), Some((Scope::History, "git")));

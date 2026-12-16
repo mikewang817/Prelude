@@ -1377,54 +1377,58 @@ pub fn run() -> i32 {
 
     println!("\n{CYAN}Prelude doctor{RESET}\n");
     let fzf = which("fzf");
-    check("fzf installed".into(), fzf.is_some(),
-          &fzf.map(|p| p.to_string_lossy().into_owned()).unwrap_or("brew install fzf".into()));
+    check("fzf installed (optional · Ctrl+R)".into(), fzf.is_some(),
+          &fzf.map(|p| p.to_string_lossy().into_owned()).unwrap_or("optional · brew install fzf".into()));
     check("zoxide (folder ranking)".into(), which("zoxide").is_some(), "optional");
 
     let global = crate::global::status();
+    check(
+        "prelude server".into(),
+        global.server_running,
+        if global.server_running {
+            "hot in-memory daemon listening on server.sock"
+        } else {
+            "stopped · start with: prelude server start"
+        },
+    );
     if global.app_installed || global.launch_agent_installed {
         check(
             "launcher panel installed".into(),
             global.app_installed && global.launch_agent_installed,
-            "ghostty quick terminal",
+            "native PreludePanel.app (zero Ghostty dependency)",
         );
         check(
             "launcher panel supervision".into(),
             global.helper_supervised,
-            "launchd keeps the panel available after a crash · prelude global start",
-        );
-        check(
-            "launcher panel instance".into(),
-            global.helper_running,
-            "prelude global start",
-        );
-        check(
-            "Ghostty Accessibility".into(),
-            global.accessibility_granted == Some(true),
-            "enable Ghostty in System Settings → Privacy & Security → Accessibility, then run: prelude global start",
-        );
-        check(
-            "launcher zsh widget".into(),
-            global.zsh_widget_available,
-            "Ctrl+R only · add eval \"$(prelude init zsh)\" to ~/.zshrc",
-        );
-        let owner = global
-            .hotkey_owner
-            .clone()
-            .unwrap_or_else(|| "another application".into());
-        check(
-            format!("global hotkey {} registered", global.selected_hotkey),
-            global.hotkey_registered,
-            &format!("{owner} may own it; free it or choose another, then run: prelude global start"),
+            "launchd keeps PreludePanel.app alive · prelude global start",
         );
         check(
             "launcher panel running".into(),
             global.helper_running,
             if global.helper_running {
-                "hidden Ghostty instance up"
+                "native PreludePanel.app up"
             } else {
-                "prelude global open"
+                "prelude global start"
             },
+        );
+        check(
+            "launcher zsh widget".into(),
+            global.zsh_widget_available,
+            "optional Ctrl+R · add eval \"$(prelude init zsh)\" to ~/.zshrc",
+        );
+        let owner = global
+            .hotkey_owner
+            .clone()
+            .unwrap_or_else(|| "another application".into());
+        let hotkey_detail = if global.hotkey_registered {
+            "Carbon hotkey active · no Accessibility permission required".to_string()
+        } else {
+            format!("{owner} may own it; free it or choose another, then run: prelude global start")
+        };
+        check(
+            format!("global hotkey {} registered", global.selected_hotkey),
+            global.hotkey_registered,
+            &hotkey_detail,
         );
     } else {
         check(

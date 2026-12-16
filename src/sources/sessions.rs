@@ -239,6 +239,87 @@ fn json_str(v: &serde_json::Value, key: &str) -> String {
     v.get(key).and_then(|x| x.as_str()).unwrap_or("").to_string()
 }
 
+/// Skip synthetic wrapper messages that coding agents inject as `role: "user"`
+/// (Claude Code local-command caveats/stdout, Codex environment/instruction
+/// preambles, system reminders) so session titles show what the person actually
+/// asked rather than XML boilerplate.
+fn clean_user_prompt(raw: &str) -> (Option<String>, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    // Extract `<command-name>/login</command-name>` as a clean slash-command
+    // fallback if a session had no real conversational prompt.
+    if let Some(start) = trimmed.find("<command-name>") {
+        let after = &trimmed[start + "<command-name>".len()..];
+        if let Some(end) = after.find("</command-name>") {
+            let cmd = after[..end].trim();
+            if !cmd.is_empty() {
+                return (None, Some(cmd.to_string()));
+            }
+        }
+    }
+    const SYNTHETIC_PREFIXES: &[&str] = &[
+        "<local-command-caveat>",
+        "<local-command-stdout>",
+        "<local-command-stderr>",
+        "<system-reminder>",
+        "<task-notification>",
+        "<environment_context>",
+        "<INSTRUCTIONS>",
+        "<permissions",
+        "<collaboration_mode>",
+        "# AGENTS.md",
+    ];
+    if SYNTHETIC_PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix)) {
+        return (None, None);
+    }
+    let flat = crate::width::flatten(trimmed);
+    if flat.is_empty() {
+        (None, None)
+    } else {
+        (Some(flat), None)
+    }
+}
+
+/// Extract text from a Codex `response_item` or `event_msg` user entry.
+fn codex_user_text(v: &serde_json::Value) -> String {
+    let ty = json_str(v, "type");
+    if ty == "event_msg" {
+        if let Some(pl) = v.get("payload") {
+            if json_str(pl, "type") == "user_message" {
+                let msg = json_str(pl, "message");
+                if !msg.is_empty() {
+                    return msg;
+                }
+            }
+        }
+    }
+    if ty == "response_item" {
+        if let Some(pl) = v.get("payload") {
+            if json_str(pl, "role") == "user" {
+                if let Some(arr) = pl.get("content").and_then(|c| c.as_array()) {
+                    for part in arr {
+                        let pt = json_str(part, "type");
+                        if matches!(pt.as_str(), "input_text" | "text") {
+                            let text = json_str(part, "text");
+                            if !text.is_empty() {
+                                return text;
+                            }
+                        }
+                    }
+                } else if let Some(s) = pl.get("content").and_then(|c| c.as_str()) {
+                    return s.to_string();
+                }
+            }
+        }
+    }
+    if ty.contains("user") {
+        return user_text(v);
+    }
+    String::new()
+}
+
 /// Claude Code: ~/.claude/projects/<encoded-cwd>/<uuid>.jsonl
 ///
 /// Worth the extra effort because it records an `ai-title` — a generated
@@ -259,7 +340,16 @@ fn scan_claude(out: &mut Vec<Raw>) {
             let mtime = f.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
             let (mut title, mut cwd) = (String::new(), String::new());
             let mut first_user = String::new();
+            let mut slash_fallback = String::new();
             for line in head_lines(&p, 400) {
+                // Fast byte pre-filter: skip tool results, thinking blocks, and
+                // progress events without paying `serde_json::from_str`.
+                let interesting = line.contains("\"ai-title\"")
+                    || (first_user.is_empty() && line.contains("\"user\""))
+                    || (cwd.is_empty() && line.contains("\"cwd\""));
+                if !interesting {
+                    continue;
+                }
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
                 if cwd.is_empty() {
                     cwd = json_str(&v, "cwd");
@@ -276,13 +366,23 @@ fn scan_claude(out: &mut Vec<Raw>) {
                         }
                     }
                     "user" if first_user.is_empty() => {
-                        first_user = user_text(&v);
+                        let (prompt, slash) = clean_user_prompt(&user_text(&v));
+                        if let Some(p) = prompt {
+                            first_user = p;
+                        } else if slash_fallback.is_empty() {
+                            if let Some(s) = slash {
+                                slash_fallback = s;
+                            }
+                        }
                     }
                     _ => {}
                 }
-                if !title.is_empty() && !cwd.is_empty() {
+                if !title.is_empty() && !cwd.is_empty() && !first_user.is_empty() {
                     break;
                 }
+            }
+            if first_user.is_empty() && !slash_fallback.is_empty() {
+                first_user = slash_fallback;
             }
             let opening = first_user.clone();
             if title.is_empty() {
@@ -302,7 +402,12 @@ fn user_text(v: &serde_json::Value) -> String {
         Some(serde_json::Value::String(s)) => s.clone(),
         Some(serde_json::Value::Array(a)) => a
             .iter()
-            .find(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+            .find(|b| {
+                matches!(
+                    b.get("type").and_then(|t| t.as_str()),
+                    Some("text" | "input_text")
+                )
+            })
             .map(|b| json_str(b, "text"))
             .unwrap_or_default(),
         _ => String::new(),
@@ -314,23 +419,43 @@ fn scan_codex(out: &mut Vec<Raw>) {
     for dir in ["sessions", "archived_sessions"] {
         let root = paths::home().join(".codex").join(dir);
         walk_jsonl(&root, &mut |p, mtime| {
-            let lines = head_lines(p, 12);
+            let lines = head_lines(p, 60);
             let mut id = String::new();
             let mut cwd = String::new();
             let mut title = String::new();
             for l in &lines {
+                if !l.contains("\"session_meta\"")
+                    && !l.contains("\"session_id\"")
+                    && !l.contains("\"user_message\"")
+                    && !l.contains("\"user\"")
+                    && !(cwd.is_empty() && (l.contains("\"cwd\"") || l.contains("\"workdir\"")))
+                {
+                    continue;
+                }
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else { continue };
                 if let Some(pl) = v.get("payload") {
                     if id.is_empty() {
                         id = json_str(pl, "session_id");
+                        if id.is_empty() && json_str(&v, "type") == "session_meta" {
+                            id = json_str(pl, "id");
+                        }
                     }
                     if cwd.is_empty() {
-                        cwd = ["cwd", "workdir", "cd"].iter().map(|k| json_str(pl, k))
-                            .find(|s| !s.is_empty()).unwrap_or_default();
+                        cwd = ["cwd", "workdir", "cd"]
+                            .iter()
+                            .map(|k| json_str(pl, k))
+                            .find(|s| !s.is_empty())
+                            .unwrap_or_default();
                     }
                 }
-                if title.is_empty() && json_str(&v, "type").contains("user") {
-                    title = crate::width::flatten(&user_text(&v));
+                if title.is_empty() {
+                    let raw = codex_user_text(&v);
+                    if let (Some(prompt), _) = clean_user_prompt(&raw) {
+                        title = prompt;
+                    }
+                }
+                if !id.is_empty() && !cwd.is_empty() && !title.is_empty() {
+                    break;
                 }
             }
             if id.is_empty() {
@@ -355,18 +480,33 @@ fn scan_codex(out: &mut Vec<Raw>) {
 fn scan_pi(out: &mut Vec<Raw>) {
     let root = paths::home().join(".pi/agent/sessions");
     walk_jsonl(&root, &mut |p, mtime| {
-        let lines = head_lines(p, 12);
+        let lines = head_lines(p, 40);
         let mut id = String::new();
         let mut cwd = String::new();
         let mut title = String::new();
         for l in &lines {
+            if !l.contains("\"session\"") && !l.contains("\"user\"") {
+                continue;
+            }
             let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else { continue };
-            if id.is_empty() && json_str(&v, "type") == "session" {
+            let ty = json_str(&v, "type");
+            if id.is_empty() && ty == "session" {
                 id = json_str(&v, "id");
                 cwd = json_str(&v, "cwd");
             }
-            if title.is_empty() && json_str(&v, "type").contains("user") {
-                title = crate::width::flatten(&user_text(&v));
+            let is_user_msg = ty.contains("user")
+                || (ty == "message"
+                    && v.get("message")
+                        .and_then(|m| m.get("role"))
+                        .and_then(|r| r.as_str())
+                        == Some("user"));
+            if title.is_empty() && is_user_msg {
+                if let (Some(prompt), _) = clean_user_prompt(&user_text(&v)) {
+                    title = prompt;
+                }
+            }
+            if !id.is_empty() && !cwd.is_empty() && !title.is_empty() {
+                break;
             }
         }
         if title.is_empty() {
@@ -1577,6 +1717,45 @@ pub fn skill_usage(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod prompt_extraction_tests {
+    use super::*;
+
+    #[test]
+    fn skips_claude_synthetic_caveat_and_keeps_slash_fallback() {
+        assert_eq!(
+            clean_user_prompt("<local-command-caveat>Caveat: DO NOT respond</local-command-caveat>"),
+            (None, None)
+        );
+        assert_eq!(
+            clean_user_prompt("<command-name>/login</command-name>\n<command-args></command-args>"),
+            (None, Some("/login".into()))
+        );
+        assert_eq!(
+            clean_user_prompt("fix the login redirect bug"),
+            (Some("fix the login redirect bug".into()), None)
+        );
+    }
+
+    #[test]
+    fn extracts_codex_user_message_and_response_item_prompts() {
+        let ev = serde_json::json!({
+            "type": "event_msg",
+            "payload": {"type": "user_message", "message": "refactor server loop"}
+        });
+        assert_eq!(codex_user_text(&ev), "refactor server loop");
+
+        let resp = serde_json::json!({
+            "type": "response_item",
+            "payload": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "benchmark file search"}]
+            }
+        });
+        assert_eq!(codex_user_text(&resp), "benchmark file search");
+    }
 }
 
 #[cfg(test)]

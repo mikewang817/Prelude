@@ -37,8 +37,138 @@ fn norm_unit(u: &str) -> String {
         .unwrap_or(l)
 }
 
-/// `10kg to lb`, `1gb to mb`, `100 usd to cny`.
+/// Fast zero-subprocess converter for everyday units and number bases.
+/// Falls back to `/usr/bin/units` only for exotic units.
+fn convert_builtin(amount: f64, sl: &str, dl: &str) -> Option<f64> {
+    // Temperature (affine)
+    let to_k = |u: &str, v: f64| match u {
+        "c" | "°c" | "degc" | "celsius" => Some(v + 273.15),
+        "f" | "°f" | "degf" | "fahrenheit" => Some((v - 32.0) * 5.0 / 9.0 + 273.15),
+        "k" | "degk" | "kelvin" => Some(v),
+        _ => None,
+    };
+    let from_k = |u: &str, k: f64| match u {
+        "c" | "°c" | "degc" | "celsius" => Some(k - 273.15),
+        "f" | "°f" | "degf" | "fahrenheit" => Some((k - 273.15) * 9.0 / 5.0 + 32.0),
+        "k" | "degk" | "kelvin" => Some(k),
+        _ => None,
+    };
+    if let (Some(k), Some(out)) = (to_k(sl, amount), to_k(sl, amount).and_then(|k| from_k(dl, k))) {
+        let _ = k;
+        return Some(out);
+    }
+
+    // Linear unit families: (family_id, factor_to_base)
+    let linear = |u: &str| -> Option<(u8, f64)> {
+        match u {
+            // 1: Length (base = meter)
+            "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => Some((1, 0.001)),
+            "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => Some((1, 0.01)),
+            "m" | "meter" | "meters" | "metre" | "metres" => Some((1, 1.0)),
+            "km" | "kilometer" | "kilometers" | "kilometre" | "kilometres" => Some((1, 1000.0)),
+            "in" | "inch" | "inches" => Some((1, 0.0254)),
+            "ft" | "foot" | "feet" => Some((1, 0.3048)),
+            "yd" | "yard" | "yards" => Some((1, 0.9144)),
+            "mi" | "mile" | "miles" => Some((1, 1609.344)),
+            "nmi" => Some((1, 1852.0)),
+            // 2: Mass (base = kilogram)
+            "mg" | "milligram" | "milligrams" => Some((2, 1e-6)),
+            "g" | "gram" | "grams" => Some((2, 1e-3)),
+            "kg" | "kilogram" | "kilograms" => Some((2, 1.0)),
+            "t" | "tonne" | "tonnes" => Some((2, 1000.0)),
+            "oz" | "ounce" | "ounces" => Some((2, 0.028_349_523_125)),
+            "lb" | "lbs" | "pound" | "pounds" => Some((2, 0.453_592_37)),
+            "st" | "stone" => Some((2, 6.350_293_18)),
+            // 3: Data (base = byte)
+            "bit" | "bits" => Some((3, 0.125)),
+            "kbit" | "kb_bit" => Some((3, 125.0)),
+            "mbit" => Some((3, 125_000.0)),
+            "gbit" => Some((3, 125_000_000.0)),
+            "b" | "byte" | "bytes" => Some((3, 1.0)),
+            "kb" | "kilobyte" | "kilobytes" => Some((3, 1_000.0)),
+            "mb" | "megabyte" | "megabytes" => Some((3, 1_000_000.0)),
+            "gb" | "gigabyte" | "gigabytes" => Some((3, 1_000_000_000.0)),
+            "tb" | "terabyte" | "terabytes" => Some((3, 1_000_000_000_000.0)),
+            "pb" | "petabyte" | "petabytes" => Some((3, 1_000_000_000_000_000.0)),
+            "kib" | "kibibyte" | "kibibytes" => Some((3, 1024.0)),
+            "mib" | "mebibyte" | "mebibytes" => Some((3, 1_048_576.0)),
+            "gib" | "gibibyte" | "gibibytes" => Some((3, 1_073_741_824.0)),
+            "tib" | "tebibyte" | "tebibytes" => Some((3, 1_099_511_627_776.0)),
+            // 4: Time (base = second)
+            "ms" | "millisecond" | "milliseconds" => Some((4, 0.001)),
+            "s" | "sec" | "secs" | "second" | "seconds" => Some((4, 1.0)),
+            "min" | "mins" | "minute" | "minutes" => Some((4, 60.0)),
+            "h" | "hr" | "hrs" | "hour" | "hours" => Some((4, 3600.0)),
+            "d" | "day" | "days" => Some((4, 86_400.0)),
+            "wk" | "week" | "weeks" => Some((4, 604_800.0)),
+            "yr" | "year" | "years" => Some((4, 31_557_600.0)),
+            // 5: Speed (base = m/s)
+            "m/s" => Some((5, 1.0)),
+            "kph" | "km/h" | "km/hr" => Some((5, 1.0 / 3.6)),
+            "mph" | "mi/h" => Some((5, 0.447_04)),
+            "kn" | "knot" | "knots" => Some((5, 1852.0 / 3600.0)),
+            // 6: Volume (base = liter)
+            "ml" | "milliliter" | "milliliters" | "millilitre" | "millilitres" => Some((6, 0.001)),
+            "l" | "liter" | "liters" | "litre" | "litres" => Some((6, 1.0)),
+            "tsp" | "teaspoon" => Some((6, 0.004_928_921_593_75)),
+            "tbsp" | "tablespoon" => Some((6, 0.014_786_764_781_25)),
+            "floz" => Some((6, 0.029_573_529_562_5)),
+            "cup" | "cups" => Some((6, 0.236_588_236_5)),
+            "pt" | "pint" | "pints" => Some((6, 0.473_176_473)),
+            "qt" | "quart" | "quarts" => Some((6, 0.946_352_946)),
+            "gal" | "gallon" | "gallons" => Some((6, 3.785_411_784)),
+            // 7: Area (base = square meter)
+            "m2" | "sqm" => Some((7, 1.0)),
+            "cm2" => Some((7, 1e-4)),
+            "km2" => Some((7, 1e6)),
+            "ha" | "hectare" | "hectares" => Some((7, 10_000.0)),
+            "acre" | "acres" => Some((7, 4_046.856_422_4)),
+            "ft2" | "sqft" => Some((7, 0.092_903_04)),
+            "mi2" | "sqmi" => Some((7, 2_589_988.110_336)),
+            _ => None,
+        }
+    };
+    let ((fa, sa), (fb, sb)) = (linear(sl)?, linear(dl)?);
+    if fa == fb {
+        Some(amount * sa / sb)
+    } else {
+        None
+    }
+}
+
+/// Convert an integer to another base: `255 to hex`, `0xff to bin`, `42 to oct`.
+fn convert_base(query: &str) -> Option<(String, String)> {
+    let low = query.trim().to_ascii_lowercase();
+    let (lhs, rhs) = [" to ", " in ", " as ", " -> ", " → "]
+        .iter()
+        .find_map(|sep| low.split_once(sep))?;
+    let lhs = lhs.trim();
+    let rhs = rhs.trim();
+    if !matches!(rhs, "hex" | "bin" | "binary" | "oct" | "octal" | "dec" | "decimal") {
+        return None;
+    }
+    let val: i64 = crate::calc::parse_radix_literal(lhs)
+        .or_else(|| lhs.replace(',', "").parse::<i64>().ok())?;
+    let out = match rhs {
+        "hex" => {
+            if val < 0 { format!("-0x{:x}", val.unsigned_abs()) } else { format!("0x{val:x}") }
+        }
+        "bin" | "binary" => {
+            if val < 0 { format!("-0b{:b}", val.unsigned_abs()) } else { format!("0b{val:b}") }
+        }
+        "oct" | "octal" => {
+            if val < 0 { format!("-0o{:o}", val.unsigned_abs()) } else { format!("0o{val:o}") }
+        }
+        _ => crate::calc::fmt_num(val as f64),
+    };
+    Some((out, format!("{lhs} → {rhs}")))
+}
+
+/// `10kg to lb`, `1gb to mb`, `100 usd to cny`, `255 to hex`.
 pub fn convert(query: &str) -> Option<(String, String)> {
+    if let Some(hit) = convert_base(query) {
+        return Some(hit);
+    }
     let (amount, src_raw, dst_raw) = parse_conversion(query)?;
     let (sl, dl) = (src_raw.to_ascii_lowercase(), dst_raw.to_ascii_lowercase());
 
@@ -56,6 +186,13 @@ pub fn convert(query: &str) -> Option<(String, String)> {
         return Some((
             format!("{} {}", crate::calc::fmt_num((val * 100.0).round() / 100.0), dl.to_uppercase()),
             format!("{amount} {} · rate {:.4}", sl.to_uppercase(), rb / ra),
+        ));
+    }
+
+    if let Some(val) = convert_builtin(amount, &sl, &dl) {
+        return Some((
+            format!("{} {}", crate::calc::fmt_num(val), dst_raw),
+            format!("{amount} {src_raw} → {dst_raw}"),
         ));
     }
 
@@ -1562,6 +1699,31 @@ pub(crate) fn quicklink_with_neighbours(exact: Item, q: &str, static_items: &[It
     rows
 }
 
+/// An exact scope name leads the list; it does not clear the room.
+///
+/// The same rule as `quicklink_with_neighbours`, arrived at the same way: it
+/// used to be the only row, and `app` is both the Applications scope and the
+/// name of a folder in most home directories. Typing `Ap` showed the
+/// catalogue and the local mixins; typing the third letter deleted all of
+/// them and left one row, with nothing saying the launcher had decided the
+/// person meant the scope. The scope command still wins the top — Enter
+/// completing to `app:` is the one thing on screen they definitely might
+/// mean — and everything else that matches simply follows it.
+pub(crate) fn scope_with_neighbours(exact: Item, q: &str, static_items: &[Item]) -> Vec<Item> {
+    // The same scope command is in the catalogue too; identity is `(kind,
+    // cmd)`, the pair `finish` dedupes on, so it appears once, at the top.
+    let same = (exact.kind, exact.cmd.clone());
+    let mut rows = vec![exact];
+    rows.extend(
+        root_items(static_items)
+            .into_iter()
+            .filter(|it| (it.kind, it.cmd.clone()) != same)
+            .filter(|it| matches_terms(it, q))
+            .take(50),
+    );
+    rows
+}
+
 /// The object an exactly-typed alias names, leading the rows that still match.
 ///
 /// The same two rules as `quicklink_with_neighbours`, for the same reason: an
@@ -1643,12 +1805,12 @@ struct ScopeDef {
 }
 
 const SCOPES: &[ScopeDef] = &[
-    ScopeDef { scope: Scope::Agent, prefix: "a:", title: "Agent Control Center", desc: "agents, runs, skills, MCP and config" },
+    ScopeDef { scope: Scope::Agent, prefix: "a:", title: "Agent Control Center", desc: "agents, runs, skills and config" },
     ScopeDef { scope: Scope::Running, prefix: "r:", title: "Running Agents", desc: "working and waiting now" },
     ScopeDef { scope: Scope::Sessions, prefix: "s:", title: "Past Conversations", desc: "all agent sessions" },
     ScopeDef { scope: Scope::Skills, prefix: "skill:", title: "Skills", desc: "all installed agent capabilities" },
     ScopeDef { scope: Scope::Files, prefix: "f:", title: "Files & Folders", desc: "current project and indexed roots" },
-    ScopeDef { scope: Scope::Clipboard, prefix: "c:", title: "Clipboard History", desc: "recent copied text" },
+    ScopeDef { scope: Scope::Clipboard, prefix: "c:", title: "Clipboard History", desc: "recent copied text, images and files" },
     ScopeDef { scope: Scope::History, prefix: "h:", title: "Shell History", desc: "recent commands" },
     ScopeDef { scope: Scope::Applications, prefix: "app:", title: "Applications", desc: "installed macOS apps" },
     ScopeDef { scope: Scope::Commands, prefix: "cmd:", title: "Commands", desc: "$PATH and system commands" },
@@ -1679,7 +1841,7 @@ pub fn scope_commands() -> Vec<Item> {
     SCOPES.iter().map(scope_item).collect()
 }
 
-fn exact_scope_command(q: &str) -> Option<Item> {
+pub(crate) fn exact_scope_command(q: &str) -> Option<Item> {
     let want = q.trim().to_ascii_lowercase();
     SCOPES.iter()
         .find(|d| d.prefix.trim_end_matches(':') == want)
@@ -1719,23 +1881,57 @@ pub fn history_toggle(q: &str) -> String {
     format!("h:{t}")
 }
 
-pub fn needs_static_items(q: &str) -> bool {
+/// Which cached item slice `_dynamic` actually needs for this query.
+///
+/// `search-items.json` holds thousands of `$PATH` binaries and shell history
+/// rows (~300KB+). Most hot keystrokes — ordinary root typing, `f:`, `dir:`,
+/// `app:`, `s:`, `r:`, `set:`, `ql:` — need either nothing or a tiny ~15KB
+/// slice (`root-mixins.json`, `files.json`, `dirs.json`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaticNeed {
+    None,
+    RootMixins,
+    Files,
+    Dirs,
+    Ports,
+    Procs,
+    Containers,
+    Full,
+}
+
+pub fn static_need(q: &str) -> StaticNeed {
     let t = q.trim();
-    scope_query(t).is_some()
-        // Ordinary name search also includes the current project's live file
-        // rows, so a file created a moment ago does not wait for the shared
-        // index. Parsing the cached snapshot costs no filesystem walk.
-        || (t.chars().count() >= 2 && !is_special(t))
-        || t.starts_with('/')
+    if let Some((scope, _)) = scope_query(t) {
+        return match scope {
+            Scope::Sessions | Scope::Running | Scope::Settings | Scope::Quicklinks => {
+                StaticNeed::None
+            }
+            Scope::Files => StaticNeed::Files,
+            Scope::Directories => StaticNeed::Dirs,
+            Scope::Applications => StaticNeed::RootMixins,
+            Scope::Ports => StaticNeed::Ports,
+            Scope::Processes => StaticNeed::Procs,
+            Scope::Containers => StaticNeed::Containers,
+            _ => StaticNeed::Full,
+        };
+    }
+    if t.starts_with('/')
         || (t.starts_with('@') && !t.chars().any(char::is_whitespace))
-        // An exact alias needs the catalogue so the rows it leads can come
-        // with it. This is a config read on the handful of keystrokes that
-        // complete a keyword, not on every keystroke.
         || exact_quicklink_item(t).is_some()
-        // A named object needs it for a stronger reason: a quicklink stores
-        // its target beside the key, but an alias stores only an identity and
-        // the row itself lives in the catalogue.
+        || exact_scope_command(t).is_some()
         || crate::aliases::target_of(t).is_some()
+    {
+        return StaticNeed::Full;
+    }
+    if t.chars().count() >= 2 && !is_special(t) {
+        return StaticNeed::RootMixins;
+    }
+    StaticNeed::None
+}
+
+#[allow(dead_code)]
+pub fn needs_static_items(q: &str) -> bool {
+    static_need(q) != StaticNeed::None
 }
 
 fn skill_prefix_rows(q: &str, static_items: &[Item]) -> Option<Vec<Item>> {
@@ -2199,7 +2395,7 @@ pub fn scoped_rows(scope: Scope, term: &str, static_items: &[Item]) -> Vec<Item>
         return crate::sources::sessions::search(term);
     }
     if scope == Scope::Files {
-        ensure_fileindex();
+        ensure_fileindex_if_missing();
         let mut rows: Vec<Item> = static_items
             .iter()
             .filter(|item| item.kind == File)
@@ -2217,7 +2413,7 @@ pub fn scoped_rows(scope: Scope, term: &str, static_items: &[Item]) -> Vec<Item>
         return finish_filesystem_rows(rows, SCOPED_FILE_RESULT_LIMIT);
     }
     if scope == Scope::Directories {
-        ensure_fileindex();
+        ensure_fileindex_if_missing();
         // zoxide and recent `cd` targets are a ranking signal, not a separate
         // definition of what a folder search is. Indexed folders fill the
         // catalogue; a folder the person actually uses wins otherwise equal
@@ -2426,7 +2622,11 @@ pub(crate) fn fallback_rows_from(text: &str, spec: &str, q: &str) -> Vec<Item> {
     if term.is_empty() || term == ":" || term == "/" || term == "@" {
         return Vec::new();
     }
-    if scope_query(term).is_some() || exact_scope_command(term).is_some() {
+    // A scope *query* is a person saying where to look, and "or the web" is
+    // not an answer to that. A bare scope *name* is not yet inside anything:
+    // "app" may be the Applications scope or a word, so it keeps the fallback
+    // like any other query.
+    if scope_query(term).is_some() {
         return Vec::new();
     }
     let links = crate::minitoml::parse(text);
@@ -2475,7 +2675,7 @@ pub const ROOT_APP_RESULT_LIMIT: usize = 5;
 const SCOPED_FILE_RESULT_LIMIT: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IndexedKind {
+pub(crate) enum IndexedKind {
     File,
     Folder,
 }
@@ -2502,28 +2702,29 @@ pub struct IndexCounts {
     pub folders: usize,
 }
 
-struct IndexRecord<'a> {
-    kind: IndexedKind,
-    path: &'a str,
-    tags: Vec<String>,
-}
-
 /// v2 records carry an explicit type. A line from the old, file-only index is
 /// still read as a file so an upgrade never turns a working search blank
 /// before the automatic rebuild has finished.
-fn parse_index_record(record: &str) -> IndexRecord<'_> {
-    let mut fields = record.split('\t');
+///
+/// Split raw bytes without allocating or parsing tag JSON: on a 30k-line index
+/// only the handful of rows that match (or are queried by `tag:`) ever need
+/// their tags decoded.
+fn parse_index_record_raw(record: &[u8]) -> (IndexedKind, &[u8], Option<&[u8]>) {
+    let record = record.strip_suffix(b"\r").unwrap_or(record);
+    let mut fields = record.split(|&b| b == b'\t');
     let first = fields.next().unwrap_or_default();
-    let (kind, path, encoded) = match first {
-        "F" => (IndexedKind::File, fields.next().unwrap_or_default(), fields.next()),
-        "D" => (IndexedKind::Folder, fields.next().unwrap_or_default(), fields.next()),
+    match first {
+        b"F" => (IndexedKind::File, fields.next().unwrap_or_default(), fields.next()),
+        b"D" => (IndexedKind::Folder, fields.next().unwrap_or_default(), fields.next()),
         _ => (IndexedKind::File, first, fields.next()),
-    };
-    IndexRecord {
-        kind,
-        path,
-        tags: encoded.and_then(|text| serde_json::from_str(text).ok()).unwrap_or_default(),
     }
+}
+
+fn decode_tags(encoded: Option<&[u8]>) -> Vec<String> {
+    encoded
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_default()
 }
 
 pub fn fileindex_path() -> std::path::PathBuf {
@@ -2546,6 +2747,15 @@ pub fn ensure_fileindex() {
         return;
     }
     crate::cache::spawn_self(&["_index"]);
+}
+
+/// Hot per-keystroke guard: `ui::search` and Settings already schedule rebuilds
+/// for stale roots; per keystroke we only trigger a build if the index file is
+/// missing, avoiding statting every search root on every letter typed.
+fn ensure_fileindex_if_missing() {
+    if !fileindex_path().exists() {
+        ensure_fileindex();
+    }
 }
 
 fn index_roots_from(text: Option<&str>) -> Vec<String> {
@@ -2774,14 +2984,72 @@ pub(crate) fn sanitized_file_tags(
     found
 }
 
+/// Dependency and build artifact trees that pollute search results and bloat
+/// the file index when a folder has no `.gitignore` above it.
+fn noise_directory(path: &std::path::Path) -> bool {
+    const NOISE: &[&str] = &[
+        "node_modules",
+        ".git",
+        "target",
+        "__pycache__",
+        ".venv",
+        "venv",
+        ".next",
+        ".nuxt",
+        "DerivedData",
+        "Pods",
+        ".gradle",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tox",
+        ".turbo",
+        ".parcel-cache",
+        "bower_components",
+    ];
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| NOISE.contains(&name))
+}
+
+#[cfg(target_os = "macos")]
+fn spotlight_tagged_paths(allowed: &std::collections::HashSet<&str>) -> Option<Vec<String>> {
+    let out = std::process::Command::new("/usr/bin/mdfind")
+        .arg("kMDItemUserTags == *")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Some(
+        text.lines()
+            .filter(|line| allowed.contains(*line))
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
 #[cfg(target_os = "macos")]
 fn finder_tags(index: &std::path::Path, lines: &[String]) -> std::collections::HashMap<String, Vec<String>> {
+    let allowed: std::collections::HashSet<&str> = lines.iter().map(String::as_str).collect();
+    // Ask Spotlight which paths actually carry a Finder tag (~70ms) so JXA
+    // reads NSURLTagNamesKey on a handful of tagged files rather than walking
+    // tens of thousands of untagged entries. Falls back to the full list when
+    // mdfind is unavailable.
+    let target_paths = match spotlight_tagged_paths(&allowed) {
+        Some(tagged) if tagged.is_empty() => return std::collections::HashMap::new(),
+        Some(tagged) => tagged,
+        None => lines.to_vec(),
+    };
+    let _ = crate::cache::write_atomic(index, target_paths.join("\n").as_bytes());
     let Some(index) = index.to_str() else { return std::collections::HashMap::new() };
     let output = run(
         &["/usr/bin/osascript", "-l", "JavaScript", "-e", FILE_TAGS_JXA, index],
         Duration::from_secs(120),
     );
-    let allowed: std::collections::HashSet<&str> = lines.iter().map(String::as_str).collect();
     sanitized_file_tags(&output, &allowed)
 }
 
@@ -2803,11 +3071,20 @@ fn indexed_paths() -> Vec<(IndexedKind, String)> {
         let walker = ignore::WalkBuilder::new(root)
             .max_depth(Some(7))
             .follow_links(false)
-            .filter_entry(|entry| !app_managed_library(entry.path()))
+            .filter_entry(|entry| {
+                !app_managed_library(entry.path())
+                    && (entry.depth() == 0 || !noise_directory(entry.path()))
+            })
             .build();
         paths.extend(walker.flatten().filter_map(|entry| {
+            // The root itself is a row: `~/App` is a search root, and a
+            // folder findable only by its children's names is not findable.
+            // Depth 0 is also the one entry whose file_type can report a
+            // symlink (`follow_links(false)` does not apply to the root a
+            // walk starts from), so it is taken as the directory `is_dir`
+            // just said it was rather than matched on file_type below.
             if entry.depth() == 0 {
-                return None;
+                return Some((IndexedKind::Folder, entry.path().to_string_lossy().into_owned()));
             }
             let kind = match entry.file_type() {
                 Some(file_type) if file_type.is_file() => IndexedKind::File,
@@ -2822,17 +3099,28 @@ fn indexed_paths() -> Vec<(IndexedKind, String)> {
     paths
 }
 
+fn clean_stale_tag_staging() {
+    if let Ok(entries) = std::fs::read_dir(paths::cache()) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("fileindex.tags."))
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 pub fn build_fileindex() -> IndexCounts {
     let Some(_lock) = crate::cache::try_lock(&index_lock_path(), Duration::ZERO) else {
         return crate::settings::index_counts().unwrap_or_default();
     };
+    clean_stale_tag_staging();
     let paths = indexed_paths();
     let tag_paths: Vec<String> = paths.iter().map(|(_, path)| path.clone()).collect();
     let staging = paths::cache().join(format!("fileindex.tags.{}", std::process::id()));
-    // Finder's tag reader accepts one path-list file. This staging file is not
-    // the live index: search continues to use the old generation throughout
-    // the walk and metadata pass.
-    let _ = crate::cache::write_atomic(&staging, tag_paths.join("\n").as_bytes());
     let tags = finder_tags(&staging, &tag_paths);
     let _ = std::fs::remove_file(&staging);
     let records: Vec<String> = paths
@@ -2854,6 +3142,154 @@ pub fn build_fileindex() -> IndexCounts {
     counts
 }
 
+/// Pre-parsed file/folder search query so a 30k-line index scan parses the
+/// query once instead of thirty thousand times.
+pub(crate) struct ParsedFileQuery {
+    pub(crate) tag_filters: Vec<String>,
+    pub(crate) ordinary: Vec<String>,
+    pub(crate) joined: String,
+    pub(crate) compact: String,
+    pub(crate) path_parts: Vec<String>,
+    pub(crate) has_term: bool,
+    pub(crate) all_ascii: bool,
+}
+
+impl ParsedFileQuery {
+    pub(crate) fn new(term: &str) -> Self {
+        let mut tag_filters = Vec::new();
+        let mut ordinary = Vec::new();
+        for raw in crate::sources::sessions::split_words(term) {
+            let word = raw.to_lowercase();
+            if let Some(tag) = word.strip_prefix("tag:") {
+                tag_filters.push(tag.to_string());
+            } else {
+                ordinary.push(word);
+            }
+        }
+        let joined = ordinary.join(" ");
+        let compact: String = ordinary.concat();
+        let path_parts = if ordinary.iter().any(|w| w.contains('/')) {
+            joined
+                .split('/')
+                .filter(|part| !part.is_empty())
+                .map(str::to_string)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let all_ascii = joined.is_ascii() && compact.is_ascii();
+        Self {
+            tag_filters,
+            ordinary,
+            joined,
+            compact,
+            path_parts,
+            has_term: !term.trim().is_empty(),
+            all_ascii,
+        }
+    }
+}
+
+#[inline]
+fn ascii_contains(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > hay.len() {
+        return None;
+    }
+    let first = needle[0];
+    let limit = hay.len() - needle.len();
+    let mut i = 0;
+    while i <= limit {
+        if hay[i].to_ascii_lowercase() == first {
+            let mut matched = true;
+            for j in 1..needle.len() {
+                if hay[i + j].to_ascii_lowercase() != needle[j] {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn is_word_boundary_byte(hay: &[u8], idx: usize) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    let prev = hay[idx - 1];
+    matches!(prev, b'_' | b'-' | b'.' | b' ' | b'/')
+        || (prev.is_ascii_lowercase() && hay[idx].is_ascii_uppercase())
+}
+
+#[inline]
+fn length_penalty(name_len: usize, query_len: usize) -> i64 {
+    (name_len.saturating_sub(query_len).min(120) * 2) as i64
+}
+
+/// Zero-allocation ASCII filename scoring for the hot 30k-line scan.
+pub(crate) fn name_score_ascii(name: &[u8], q: &ParsedFileQuery) -> Option<i64> {
+    if q.ordinary.is_empty() {
+        return Some(0);
+    }
+    let joined = q.joined.as_bytes();
+    if name.eq_ignore_ascii_case(joined) {
+        return Some(10_000);
+    }
+    if name.len() >= joined.len() && name[..joined.len()].eq_ignore_ascii_case(joined) {
+        return Some(8_000 - length_penalty(name.len(), joined.len()));
+    }
+    if let Some(pos) = ascii_contains(name, joined) {
+        let boundary = if is_word_boundary_byte(name, pos) { 300 } else { 0 };
+        return Some(6_000 + boundary - length_penalty(name.len(), joined.len()));
+    }
+    if q.ordinary.len() > 1
+        && q.ordinary
+            .iter()
+            .all(|needle| ascii_contains(name, needle.as_bytes()).is_some())
+    {
+        return Some(5_000 - length_penalty(name.len(), q.compact.len()));
+    }
+    let compact = q.compact.as_bytes();
+    if name.len() < compact.len() || compact.is_empty() {
+        return None;
+    }
+    let mut ci = 0usize;
+    let mut first_pos = 0usize;
+    let mut boundaries = 0i64;
+    let mut consecutive = 0i64;
+    let mut prev_match = usize::MAX;
+    for (idx, &b) in name.iter().enumerate() {
+        if b.to_ascii_lowercase() == compact[ci] {
+            if ci == 0 {
+                first_pos = idx;
+            }
+            if is_word_boundary_byte(name, idx) {
+                boundaries += 1;
+            }
+            if prev_match != usize::MAX && idx == prev_match + 1 {
+                consecutive += 1;
+            }
+            prev_match = idx;
+            ci += 1;
+            if ci == compact.len() {
+                let span = idx - first_pos + 1;
+                let tightness = (compact.len() * 400 / span.max(1)) as i64;
+                let bonus = (boundaries * 40 + consecutive * 60 + tightness).min(1_200);
+                return Some(2_500 + bonus - length_penalty(name.len(), compact.len()));
+            }
+        }
+    }
+    None
+}
+
 fn name_score(name: &str, needles: &[String]) -> Option<i64> {
     if needles.is_empty() {
         return Some(0);
@@ -2864,13 +3300,13 @@ fn name_score(name: &str, needles: &[String]) -> Option<i64> {
         return Some(10_000);
     }
     if name.starts_with(&joined) {
-        return Some(8_000);
+        return Some(8_000 - length_penalty(name.len(), joined.len()));
     }
     if name.contains(&joined) {
-        return Some(6_000);
+        return Some(6_000 - length_penalty(name.len(), joined.len()));
     }
     if needles.iter().all(|needle| name.contains(needle)) {
-        return Some(5_000);
+        return Some(5_000 - length_penalty(name.len(), joined.len()));
     }
     // A forgiving subsequence belongs below every real substring match. It
     // tolerates remembered abbreviations without making parent paths search
@@ -2880,71 +3316,92 @@ fn name_score(name: &str, needles: &[String]) -> Option<i64> {
     compact
         .chars()
         .all(|wanted| chars.by_ref().any(|candidate| candidate == wanted))
-        .then_some(3_000)
+        .then(|| 3_000 - length_penalty(name.len(), compact.len()))
 }
 
-fn filesystem_score(
-    name: &str,
-    path: &str,
-    tags: &[String],
-    term: &str,
-    kind: IndexedKind,
-) -> Option<i64> {
-    let words: Vec<String> = crate::sources::sessions::split_words(term)
-        .into_iter()
-        .map(|word| word.to_lowercase())
-        .collect();
-    let tags_low: Vec<String> = tags.iter().map(|tag| tag.to_lowercase()).collect();
-    let mut ordinary = Vec::new();
-    for word in words {
-        if let Some(tag) = word.strip_prefix("tag:") {
-            if tag.is_empty() || !tags_low.iter().any(|candidate| candidate.contains(tag)) {
-                return None;
-            }
-        } else {
-            ordinary.push(word);
-        }
-    }
-    let path_query = ordinary.iter().any(|word| word.contains('/'));
-    let score = if ordinary.is_empty() {
-        4_000
-    } else if let Some(score) = name_score(name, &ordinary) {
-        score
-    } else if path_query && path_matches(path, &ordinary) {
-        4_500
-    } else if ordinary
-        .iter()
-        .all(|needle| tags_low.iter().any(|candidate| candidate.contains(needle)))
-    {
-        4_000
+pub(crate) fn name_score_parsed(name: &str, q: &ParsedFileQuery) -> Option<i64> {
+    if q.all_ascii && name.is_ascii() {
+        name_score_ascii(name.as_bytes(), q)
     } else {
-        return None;
-    };
-    Some(score + if kind == IndexedKind::Folder && !term.trim().is_empty() { 250 } else { 0 })
+        name_score(name, &q.ordinary)
+    }
 }
 
-fn path_matches(path: &str, words: &[String]) -> bool {
-    let query = words.join(" ");
-    let parts: Vec<&str> = query.split('/').filter(|part| !part.is_empty()).collect();
+pub(crate) fn path_matches_parts(path: &str, parts: &[String]) -> bool {
     if parts.is_empty() {
         return false;
     }
-    let components: Vec<String> = path
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .map(str::to_lowercase)
-        .collect();
-    let mut at = 0;
+    let mut at = 0usize;
+    let mut comps = path.split('/').filter(|part| !part.is_empty());
     for part in parts {
-        let Some(found) = components[at..].iter().position(|component| component.contains(part)) else {
+        let ascii = part.is_ascii();
+        let part_bytes = part.as_bytes();
+        let mut found = false;
+        for comp in comps.by_ref() {
+            let hit = if ascii && comp.is_ascii() {
+                ascii_contains(comp.as_bytes(), part_bytes).is_some()
+            } else {
+                comp.to_lowercase().contains(part)
+            };
+            if hit {
+                found = true;
+                at += 1;
+                break;
+            }
+        }
+        if !found {
             return false;
-        };
-        at += found + 1;
+        }
+    }
+    at == parts.len()
+}
+
+pub(crate) fn tags_match_filters(tags: &[String], filters: &[String]) -> bool {
+    for want in filters {
+        if want.is_empty() {
+            return false;
+        }
+        let ascii = want.is_ascii();
+        let want_bytes = want.as_bytes();
+        let ok = tags.iter().any(|tag| {
+            if ascii && tag.is_ascii() {
+                ascii_contains(tag.as_bytes(), want_bytes).is_some()
+            } else {
+                tag.to_lowercase().contains(want)
+            }
+        });
+        if !ok {
+            return false;
+        }
     }
     true
 }
 
-fn indexed_item(kind: IndexedKind, path: &str, tags: &[String], score: i64) -> Item {
+fn filesystem_score_parsed(
+    name: &str,
+    path: &str,
+    tags: &[String],
+    q: &ParsedFileQuery,
+    kind: IndexedKind,
+) -> Option<i64> {
+    if !q.tag_filters.is_empty() && !tags_match_filters(tags, &q.tag_filters) {
+        return None;
+    }
+    let score = if q.ordinary.is_empty() {
+        4_000
+    } else if let Some(score) = name_score_parsed(name, q) {
+        score
+    } else if !q.path_parts.is_empty() && path_matches_parts(path, &q.path_parts) {
+        4_500
+    } else if !tags.is_empty() && tags_match_filters(tags, &q.ordinary) {
+        4_000
+    } else {
+        return None;
+    };
+    Some(score + if kind == IndexedKind::Folder && q.has_term { 250 } else { 0 })
+}
+
+pub(crate) fn indexed_item(kind: IndexedKind, path: &str, tags: &[String], score: i64) -> Item {
     let name = path.rsplit('/').next().unwrap_or(path).to_string();
     let parent = path.rsplit_once('/').map(|(dir, _)| paths::tilde(dir)).unwrap_or_default();
     let cmd = match kind {
@@ -2969,12 +3426,13 @@ fn indexed_kind(item: &Item) -> IndexedKind {
 }
 
 fn scored_filesystem_item(mut item: Item, term: &str, bonus: i64) -> Option<Item> {
+    let q = ParsedFileQuery::new(term);
     let path = item.get("path").to_string();
     let name = std::path::Path::new(&path)
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(&item.title);
-    let score = filesystem_score(name, &path, &[], term, indexed_kind(&item))? + bonus;
+    let score = filesystem_score_parsed(name, &path, &[], &q, indexed_kind(&item))? + bonus;
     item.data.insert("rank".into(), format!("{score:.3}"));
     item.score = item.band() as f64 + score as f64;
     Some(item)
@@ -3047,28 +3505,98 @@ impl Ord for FileCandidate<'_> {
     }
 }
 
-fn search_fileindex_from_kind(
-    text: &str,
+pub(crate) fn search_fileindex_from_bytes(
+    bytes: &[u8],
     term: &str,
     wanted: Option<IndexedKind>,
     limit: usize,
 ) -> Vec<Item> {
-    let mut best = std::collections::BinaryHeap::with_capacity(limit.saturating_add(1));
-    for line in text.lines() {
-        let record = parse_index_record(line);
-        if record.path.is_empty() || wanted.is_some_and(|kind| kind != record.kind) {
+    let q = ParsedFileQuery::new(term);
+    let has_tag_filters = !q.tag_filters.is_empty();
+    let mut best: std::collections::BinaryHeap<FileCandidate<'_>> =
+        std::collections::BinaryHeap::with_capacity(limit.saturating_add(1));
+
+    for line in bytes.split(|&b| b == b'\n') {
+        if line.is_empty() {
             continue;
         }
-        let name = record.path.rsplit('/').next().unwrap_or(record.path);
-        let Some(score) = filesystem_score(name, record.path, &record.tags, term, record.kind) else {
+        let (kind, path_bytes, encoded_tags) = parse_index_record_raw(line);
+        if path_bytes.is_empty() || wanted.is_some_and(|w| w != kind) {
             continue;
+        }
+        // Fast skip: a `tag:` query can never match a record with no tags column.
+        if has_tag_filters && encoded_tags.is_none() {
+            continue;
+        }
+        let name_bytes = match path_bytes.iter().rposition(|&b| b == b'/') {
+            Some(pos) => &path_bytes[pos + 1..],
+            None => path_bytes,
         };
+        let mut decoded_tags: Option<Vec<String>> = None;
+        if has_tag_filters {
+            let tags = decode_tags(encoded_tags);
+            if !tags_match_filters(&tags, &q.tag_filters) {
+                continue;
+            }
+            decoded_tags = Some(tags);
+        }
+
+        let base_score = if q.ordinary.is_empty() {
+            Some(4_000)
+        } else if q.all_ascii && name_bytes.is_ascii() {
+            name_score_ascii(name_bytes, &q)
+        } else {
+            std::str::from_utf8(name_bytes)
+                .ok()
+                .and_then(|name| name_score(name, &q.ordinary))
+        };
+
+        let score = match base_score {
+            Some(s) => s,
+            None => {
+                if !q.path_parts.is_empty() {
+                    let Ok(path_str) = std::str::from_utf8(path_bytes) else { continue };
+                    if path_matches_parts(path_str, &q.path_parts) {
+                        4_500
+                    } else if encoded_tags.is_some() {
+                        let tags = decoded_tags.get_or_insert_with(|| decode_tags(encoded_tags));
+                        if !tags.is_empty() && tags_match_filters(tags, &q.ordinary) {
+                            4_000
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                } else if encoded_tags.is_some() {
+                    let tags = decoded_tags.get_or_insert_with(|| decode_tags(encoded_tags));
+                    if !tags.is_empty() && tags_match_filters(tags, &q.ordinary) {
+                        4_000
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
+        };
+
+        let score = score + if kind == IndexedKind::Folder && q.has_term { 250 } else { 0 };
+        // Early reject before allocating `name_lower` or decoding tags:
+        // when the Top-K heap is full, any strictly lower score cannot win.
+        if best.len() >= limit && best.peek().is_some_and(|worst| score < worst.score) {
+            continue;
+        }
+
+        let Ok(path_str) = std::str::from_utf8(path_bytes) else { continue };
+        let Ok(name_str) = std::str::from_utf8(name_bytes) else { continue };
+        let tags = decoded_tags.unwrap_or_else(|| decode_tags(encoded_tags));
         let candidate = FileCandidate {
-            kind: record.kind,
-            path: record.path,
-            tags: record.tags,
+            kind,
+            path: path_str,
+            tags,
             score,
-            name_lower: name.to_lowercase(),
+            name_lower: name_str.to_lowercase(),
         };
         if best.len() < limit {
             best.push(candidate);
@@ -3089,7 +3617,7 @@ fn search_fileindex_from_kind(
 
 #[cfg(test)]
 pub(crate) fn search_fileindex_from(text: &str, term: &str) -> Vec<Item> {
-    search_fileindex_from_kind(text, term, None, SCOPED_FILE_RESULT_LIMIT)
+    search_fileindex_from_bytes(text.as_bytes(), term, None, SCOPED_FILE_RESULT_LIMIT)
 }
 
 fn search_fileindex_kind(
@@ -3097,8 +3625,8 @@ fn search_fileindex_kind(
     wanted: Option<IndexedKind>,
     limit: usize,
 ) -> Option<Vec<Item>> {
-    let text = std::fs::read_to_string(fileindex_path()).ok()?;
-    Some(search_fileindex_from_kind(&text, term, wanted, limit))
+    let bytes = std::fs::read(fileindex_path()).ok()?;
+    Some(search_fileindex_from_bytes(&bytes, term, wanted, limit))
 }
 
 /// Search a prebuilt local index. Finder tags are captured while rebuilding,
@@ -3115,7 +3643,7 @@ pub fn root_filesystem_rows(term: &str, static_items: &[Item]) -> Vec<Item> {
     if term.is_empty() || term.chars().count() < 2 || term.starts_with("tag:") {
         return Vec::new();
     }
-    ensure_fileindex();
+    ensure_fileindex_if_missing();
     let mut rows = search_fileindex_kind(term, None, ROOT_FILE_RESULT_LIMIT).unwrap_or_default();
     rows.extend(
         static_items
@@ -3327,10 +3855,13 @@ pub fn is_special(q: &str) -> bool {
     if translate_query(t).is_some() {
         return true;
     }
-    if crate::calc::calc(t).is_some() || crate::calc::timecalc(t).is_some() {
+    if crate::calc::calc(t).is_some()
+        || crate::calc::timecalc(t).is_some()
+        || t.eq_ignore_ascii_case("uuid")
+    {
         return true;
     }
-    if parse_conversion(t).is_some() {
+    if parse_conversion(t).is_some() || convert_base(t).is_some() {
         return true;
     }
     match t.split_once(char::is_whitespace) {
@@ -3346,7 +3877,7 @@ pub fn dynamic_rows_with(q: &str, static_items: &[Item]) -> Vec<Item> {
         return scope_commands();
     }
     if let Some(item) = exact_scope_command(q) {
-        return vec![item];
+        return scope_with_neighbours(item, q, static_items);
     }
     if let Some((scope, term)) = scope_query(q) {
         return scoped_rows(scope, term, static_items);
@@ -3363,7 +3894,7 @@ pub fn dynamic_rows_with(q: &str, static_items: &[Item]) -> Vec<Item> {
         // `OpenGhostty/main` may find main.swift below that folder, while the
         // ordinary `OpenGhostty` query returns only the folder itself.
         if !q.trim().starts_with('/') && looks_like_local_path(q) {
-            ensure_fileindex();
+            ensure_fileindex_if_missing();
             if let Some(hits) = search_fileindex_kind(q.trim(), None, SCOPED_FILE_RESULT_LIMIT) {
                 return hits;
             }
@@ -3388,6 +3919,11 @@ pub fn dynamic_rows_with(q: &str, static_items: &[Item]) -> Vec<Item> {
                 .sub(&url)
                 .put("url", url),
         );
+    }
+    if q.trim().eq_ignore_ascii_case("uuid") {
+        if let Some(id) = crate::calc::uuid_v4() {
+            rows.push(Item::new(id.clone(), Kind::Calc).title(id).sub("random UUID v4"));
+        }
     }
     if let Some(v) = crate::calc::calc(q) {
         rows.push(Item::new(v.clone(), Kind::Calc).title(v).sub(q.trim()));
@@ -3751,6 +4287,21 @@ mod tests {
         // And an apostrophe in an ordinary English search is not a quote —
         // `split_words` only quotes when the mark is closed later.
         assert_eq!(parse_agent_filters("don't panic").1, ["don't", "panic"]);
+    }
+
+    #[test]
+    fn builtin_converter_and_noise_filters_work_without_subprocesses() {
+        assert_eq!(convert("10kg to lb").unwrap().0, "22.046226 lb");
+        assert_eq!(convert("100c to f").unwrap().0, "212 f");
+        assert_eq!(convert("0c to f").unwrap().0, "32 f");
+        assert_eq!(convert("1gb to mb").unwrap().0, "1,000 mb");
+        assert_eq!(convert("1gib to mib").unwrap().0, "1,024 mib");
+        assert_eq!(convert("255 to hex").unwrap().0, "0xff");
+        assert_eq!(convert("0xff to bin").unwrap().0, "0b11111111");
+        assert!(noise_directory(std::path::Path::new("/tmp/proj/node_modules")));
+        assert!(noise_directory(std::path::Path::new("/tmp/proj/target")));
+        assert!(noise_directory(std::path::Path::new("/tmp/proj/.git")));
+        assert!(!noise_directory(std::path::Path::new("/tmp/proj/src")));
     }
 
     #[test]

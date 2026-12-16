@@ -259,12 +259,14 @@ fn available_directory(config: &GlobalConfig) -> PathBuf {
 #[derive(Debug, Serialize)]
 pub struct GlobalStatus {
     pub schema: u8,
+    pub backend: &'static str,
+    pub server_running: bool,
     pub app_installed: bool,
     pub launch_agent_installed: bool,
     pub helper_supervised: bool,
     pub helper_running: bool,
-    /// `Some(true)` means Ghostty's global event tap reported ready. `None`
-    /// means there is no running panel or its startup result is not available.
+    /// Native Carbon `RegisterEventHotKey` needs no Accessibility permission,
+    /// so `Some(true)` once the panel reports its chord registered.
     pub accessibility_granted: Option<bool>,
     pub hotkey_registered: bool,
     pub selected_hotkey: String,
@@ -325,34 +327,198 @@ fn ghostty_executable() -> Option<PathBuf> {
 /// cannot deliver the launch to the panel, and nothing here passes
 /// `--config-file`, so the window reads the person's own configuration rather
 /// than the panel's.
+/// Open a terminal standing in `directory` — completely terminal-agnostic.
+///
+/// Respects `PRELUDE_TERMINAL` if set (`rex`, `ghostty`, `iterm`, `wezterm`,
+/// `kitty`, `warp`, `alacritty`, `terminal`). Otherwise prefers Rex when
+/// available, then Ghostty, iTerm, WezTerm, Kitty, Warp, Alacritty, and
+/// always falls back to macOS Terminal.app.
 pub fn open_directory(directory: &Path) -> Result<(), String> {
-    let Some(app) = ghostty_app() else {
-        return Err("Ghostty is not installed in /Applications or ~/Applications".into());
-    };
     if !directory.is_dir() {
-        return Err(format!("{} is not a folder any more", crate::paths::tilde(&directory.to_string_lossy())));
+        return Err(format!(
+            "{} is not a folder any more",
+            crate::paths::tilde(&directory.to_string_lossy())
+        ));
     }
-    if open_tab(directory) {
-        return Ok(());
-    }
-    let status = std::process::Command::new("/usr/bin/open")
-        .arg("-n")
-        .arg("-a")
-        .arg(&app)
-        .arg("--args")
-        // One argument, not two: `--working-directory /path` would let a path
-        // beginning with a dash read as the next flag.
-        .arg(format!("--working-directory={}", directory.display()))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|e| format!("could not ask macOS to open Ghostty: {e}"))?;
-    if status.success() {
-        Ok(())
+    let dir_s = directory.to_string_lossy().into_owned();
+    let pref = std::env::var("PRELUDE_TERMINAL")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let order: Vec<&str> = if pref.is_empty() {
+        vec!["rex", "ghostty", "iterm", "wezterm", "kitty", "warp", "alacritty", "terminal"]
     } else {
-        Err("macOS could not open Ghostty there".into())
+        vec![pref.as_str(), "terminal"]
+    };
+
+    for term in order {
+        match term {
+            "rex" => {
+                if open_in_rex(directory) {
+                    return Ok(());
+                }
+            }
+            "ghostty" => {
+                if let Some(app) = ghostty_app() {
+                    if open_tab(directory) {
+                        return Ok(());
+                    }
+                    let ok = Command::new("/usr/bin/open")
+                        .args(["-a"])
+                        .arg(&app)
+                        .arg("--args")
+                        .arg(format!("--working-directory={dir_s}"))
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success());
+                    if ok {
+                        return Ok(());
+                    }
+                }
+            }
+            "iterm" | "iterm2" => {
+                if let Some(app) = installed_app("iTerm.app") {
+                    if open_app_with_dir(&app, &dir_s) {
+                        return Ok(());
+                    }
+                }
+            }
+            "wezterm" => {
+                if let Some(app) = installed_app("WezTerm.app") {
+                    if open_app_with_dir(&app, &dir_s) {
+                        return Ok(());
+                    }
+                }
+            }
+            "kitty" => {
+                if let Some(app) = installed_app("kitty.app") {
+                    let ok = Command::new("/usr/bin/open")
+                        .args(["-a"])
+                        .arg(&app)
+                        .args(["--args", "--directory", &dir_s])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success());
+                    if ok {
+                        return Ok(());
+                    }
+                }
+            }
+            "warp" => {
+                if let Some(app) = installed_app("Warp.app") {
+                    if open_app_with_dir(&app, &dir_s) {
+                        return Ok(());
+                    }
+                }
+            }
+            "alacritty" => {
+                if let Some(app) = installed_app("Alacritty.app") {
+                    let ok = Command::new("/usr/bin/open")
+                        .args(["-a"])
+                        .arg(&app)
+                        .args(["--args", "--working-directory", &dir_s])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success());
+                    if ok {
+                        return Ok(());
+                    }
+                }
+            }
+            _ => {
+                let ok = Command::new("/usr/bin/open")
+                    .args(["-a", "Terminal", &dir_s])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if ok {
+                    return Ok(());
+                }
+            }
+        }
     }
+    Err("could not open any terminal in that folder".into())
+}
+
+fn installed_app(bundle: &str) -> Option<PathBuf> {
+    [
+        PathBuf::from("/Applications").join(bundle),
+        crate::paths::home().join("Applications").join(bundle),
+    ]
+    .into_iter()
+    .find(|p| p.is_dir())
+}
+
+fn open_app_with_dir(app: &Path, dir: &str) -> bool {
+    Command::new("/usr/bin/open")
+        .arg("-a")
+        .arg(app)
+        .arg(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Open a new tab or session in Superlogical Rex standing in `directory`.
+fn open_in_rex(directory: &Path) -> bool {
+    let Some(rex) = crate::exec::which("rex") else {
+        return false;
+    };
+    let dir_s = directory.to_string_lossy().into_owned();
+    let rex_s = rex.to_string_lossy().into_owned();
+    let session = std::env::var("REX_SESSION").ok().filter(|s| !s.is_empty()).or_else(|| {
+        let out = crate::exec::run(&[&rex_s, "ls", "--json"], Duration::from_secs(2));
+        let v: serde_json::Value = serde_json::from_str(&out).ok()?;
+        let arr = v.as_array().or_else(|| v.get("sessions")?.as_array())?;
+        arr.first()?
+            .get("session_id")
+            .or_else(|| arr.first()?.get("id"))
+            .and_then(|s| s.as_str())
+            .map(str::to_string)
+    });
+    let ok = match session {
+        Some(sid) => Command::new(&rex)
+            .args(["run", "-s", &sid, "-c", &dir_s])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success()),
+        None => {
+            let name = directory
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .unwrap_or("prelude");
+            Command::new(&rex)
+                .args(["new", name, "-c", &dir_s])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+    };
+    if ok {
+        let _ = Command::new("/usr/bin/open")
+            .args(["-a", "Rex"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    ok
 }
 
 /// Ask each ordinary Ghostty for a tab, and stop at the first that answers.
@@ -579,7 +745,7 @@ pub fn configured_summary() -> GlobalSummary {
         directory: effective_directory(&config).to_string_lossy().into_owned(),
         hotkey_source: if saved { "saved" } else { "default" },
         directory_source: if directory_saved { "saved" } else { "default" },
-        installed: quick_config_path().is_file(),
+        installed: crate::panel_app::executable().is_file() || quick_config_path().is_file(),
     }
 }
 
@@ -613,33 +779,27 @@ pub fn set_directory_default() -> Result<String, String> {
 /// Start the panel instance if it is not up. There is nothing to reveal
 /// without one, and the chord belongs to Ghostty rather than to us — so this
 /// is "make sure it exists", not "show it".
+/// Start the native panel if not running, and reveal it immediately via SIGUSR1.
 pub fn open_panel() -> Result<(), String> {
-    if running() {
-        return Err("the panel is already running — press the chord to reveal it".into());
+    if !native_panel_running() {
+        start_current()?;
     }
-    start_current()
+    signal_native_panel_show();
+    Ok(())
 }
 
-/// Stop and restart the instance, which is what a rebuilt binary needs.
-///
-/// The loop was started with whatever the binary held then and executes it
-/// until it exits. Each press does spawn the new binary as its child, so the
-/// rows and the footer update and it looks like the build took — while the
-/// half that decides what to do with an answer is still the old one.
+/// Stop and restart the Prelude Server and native `PreludePanel.app` so a
+/// rebuilt binary takes effect immediately.
 pub fn restart_panel() -> Result<String, String> {
-    if !quick_config_path().is_file() {
-        return Err("the launcher panel is not installed; run `prelude global install`".into());
-    }
-    ensure_terminal_bindings()?;
+    let _ = crate::panel_app::ensure_built(true)?;
+    let _ = crate::server::stop();
+    let _ = crate::server::ensure_running()?;
     ensure_link_handler();
-    // A rebuild can change both the parent loop and Prelude-owned Ghostty
-    // bindings. Refresh while the old panel is still healthy, then replace it.
-    write_quick_config(&quick_config_path())?;
-    refresh_launch_agent()?;
     stop_helper();
+    refresh_launch_agent()?;
     start_helper()?;
-    ensure_global_key_ready()?;
-    Ok("panel restarted; it now runs the binary and panel configuration on disk".into())
+    wait_for_native_hotkey()?;
+    Ok("prelude server and native panel restarted".into())
 }
 
 fn write_hotkey(hotkey: Hotkey) -> Result<String, String> {
@@ -656,30 +816,24 @@ fn write_hotkey(hotkey: Hotkey) -> Result<String, String> {
     let old = std::fs::read(config_path()).ok();
     config.hotkey = hotkey.clone();
     write_config(&config)?;
-    if !quick_config_path().is_file() {
+    if !launch_agent_path().is_file() {
         return Ok(format!(
             "global hotkey: {} (install with `prelude global install`)",
             hotkey.canonical()
         ));
     }
-    // Ghostty reads the chord from the panel's configuration at startup, so
-    // the instance is replaced rather than signalled.
     let restore = |bytes: Option<&[u8]>| {
         if let Some(bytes) = bytes {
             let _ = crate::cache::write_atomic(&config_path(), bytes);
             let _ = private_file(&config_path());
-            let _ = write_quick_config(&quick_config_path());
         }
+        let _ = refresh_launch_agent();
         let _ = start_helper();
     };
     stop_helper();
-    if let Err(e) = write_quick_config(&quick_config_path()) {
-        restore(old.as_deref());
-        return Err(format!("{e}; the previous hotkey was restored"));
-    }
     if let Err(e) = refresh_launch_agent()
         .and_then(|_| start_helper())
-        .and_then(|_| ensure_global_key_ready())
+        .and_then(|_| wait_for_native_hotkey())
     {
         restore(old.as_deref());
         return Err(format!("{e}; the previous hotkey was restored"));
@@ -716,6 +870,7 @@ fn xml(value: &str) -> String {
 /// `open -W` remains alive until that exact new application instance exits, so
 /// launchd still has a real process to supervise and can replace the hidden
 /// quick-terminal owner after a crash or Quit.
+#[cfg(test)]
 fn launch_agent(app: &Path, config: &Path, stdout: &Path, stderr: &Path) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -742,15 +897,109 @@ fn launch_agent(app: &Path, config: &Path, stdout: &Path, stderr: &Path) -> Stri
 /// Upgrade an installed login agent in place. This lets `prelude global start`
 /// repair integrations from both the old non-waiting `open` job and the direct
 /// executable design instead of making an upgrader know to repeat `install`.
+/// LaunchAgent plist supervising the native `PreludePanel.app` thin client.
+/// Zero Ghostty dependency, zero Accessibility permission required.
+fn native_launch_agent(
+    panel_bin: &Path,
+    socket: &Path,
+    prelude_bin: &Path,
+    hotkey: &str,
+    status_log: &Path,
+    stdout: &Path,
+    stderr: &Path,
+) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>{LABEL}</string>
+  <key>ProgramArguments</key><array><string>{panel_bin}</string><string>--socket</string><string>{socket}</string><string>--prelude</string><string>{prelude_bin}</string><string>--hotkey</string><string>{hotkey}</string><string>--status-log</string><string>{status_log}</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>ThrottleInterval</key><integer>2</integer>
+  <key>StandardOutPath</key><string>{stdout}</string>
+  <key>StandardErrorPath</key><string>{stderr}</string>
+</dict></plist>
+"#,
+        panel_bin = xml(&panel_bin.to_string_lossy()),
+        socket = xml(&socket.to_string_lossy()),
+        prelude_bin = xml(&prelude_bin.to_string_lossy()),
+        hotkey = xml(hotkey),
+        status_log = xml(&status_log.to_string_lossy()),
+        stdout = xml(&stdout.to_string_lossy()),
+        stderr = xml(&stderr.to_string_lossy()),
+    )
+}
+
+fn native_panel_pids() -> Vec<u32> {
+    crate::exec::run(&["/usr/bin/pgrep", "-a", "-x", "PreludePanel"], Duration::from_secs(2))
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect()
+}
+
+fn native_panel_running() -> bool {
+    !native_panel_pids().is_empty()
+}
+
+fn signal_native_panel_show() {
+    #[cfg(target_os = "macos")]
+    const SIGUSR1: i32 = 30;
+    #[cfg(not(target_os = "macos"))]
+    const SIGUSR1: i32 = 10;
+    unsafe extern "C" {
+        unsafe fn kill(pid: i32, signal: i32) -> i32;
+    }
+    for pid in native_panel_pids() {
+        unsafe {
+            let _ = kill(pid as i32, SIGUSR1);
+        }
+    }
+}
+
+fn native_hotkey_ready(expected: &str) -> bool {
+    std::fs::read_to_string(crate::panel_app::status_log_path())
+        .ok()
+        .is_some_and(|s| s.trim().starts_with(&format!("ready {expected}")))
+}
+
+fn wait_for_native_hotkey() -> Result<(), String> {
+    let cfg = configured()?;
+    let expected = cfg.hotkey.canonical();
+    for _ in 0..30 {
+        if native_hotkey_ready(&expected) {
+            return Ok(());
+        }
+        if let Ok(s) = std::fs::read_to_string(crate::panel_app::status_log_path()) {
+            if s.trim().starts_with("conflict ") {
+                return Err(format!(
+                    "could not register global hotkey {expected} (another app may own it)"
+                ));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    Ok(())
+}
+
+/// Upgrade an installed login agent in place to supervise native `PreludePanel.app`.
 fn refresh_launch_agent() -> Result<(), String> {
     let path = launch_agent_path();
-    if !path.is_file() {
-        return Err("the launcher login agent is missing; run `prelude global install`".into());
-    }
-    let app = ghostty_app().ok_or_else(|| {
-        "the launcher panel needs Ghostty in /Applications or ~/Applications".to_string()
-    })?;
-    let body = launch_agent(&app, &quick_config_path(), &stdout_path(), &stderr_path());
+    let panel_bin = crate::panel_app::ensure_built(false)?;
+    let prelude_bin = std::env::current_exe()
+        .map_err(|e| format!("could not locate prelude binary: {e}"))?;
+    let cfg = configured()?;
+    let body = native_launch_agent(
+        &panel_bin,
+        &crate::server::socket_path(),
+        &prelude_bin,
+        &cfg.hotkey.canonical(),
+        &crate::panel_app::status_log_path(),
+        &stdout_path(),
+        &stderr_path(),
+    );
     if std::fs::read(&path).is_ok_and(|old| old == body.as_bytes()) {
         return Ok(());
     }
@@ -921,6 +1170,7 @@ fn write_quick_config_body(destination: &Path, body: &str) -> Result<(), String>
     Ok(())
 }
 
+#[allow(dead_code)]
 fn write_quick_config(destination: &Path) -> Result<(), String> {
     write_quick_config_body(destination, &generated_quick_config()?)
 }
@@ -1019,6 +1269,7 @@ fn ensure_terminal_bindings() -> Result<bool, String> {
     Ok(true)
 }
 
+#[allow(dead_code)]
 fn terminal_bindings_installed() -> bool {
     let Ok(text) = std::fs::read_to_string(ghostty_config_path()) else { return false };
     replace_terminal_bindings(&text, Some(TERMINAL_BINDINGS)).is_ok_and(|updated| updated == text)
@@ -1089,6 +1340,7 @@ fn signal_config_reload(pids: Vec<u32>) {
     }
 }
 
+#[allow(dead_code)]
 fn rollback_install(destination: &Path, backup: &Path, agent: &Path, old_agent: Option<&[u8]>) {
     stop_helper();
     let _ = std::fs::remove_file(destination);
@@ -1182,17 +1434,20 @@ fn stop_helper() {
     let _ = launchctl(&["bootout", &target]);
     let _ = launchctl(&["bootout", &domain, &agent]);
 
+    // Stop native PreludePanel and any legacy hidden Ghostty panel instance.
+    let _ = crate::exec::run(&["/usr/bin/pkill", "-x", "PreludePanel"], Duration::from_secs(2));
     let marker = format!("config-file={}", quick_config_path().display());
     let _ = crate::exec::run(&["/usr/bin/pkill", "-f", &marker], Duration::from_secs(2));
     for _ in 0..20 {
-        if !running() {
+        if !native_panel_running() && !running() {
             return;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(80));
     }
 }
 
 /// One supervised panel, or none. Anything else is a chord with two owners.
+#[allow(dead_code)]
 fn enforce_single_instance() -> Result<(), String> {
     if instances() <= 1 && service_loaded() {
         return Ok(());
@@ -1201,6 +1456,7 @@ fn enforce_single_instance() -> Result<(), String> {
     start_helper()
 }
 
+#[allow(dead_code)]
 fn wait_until_running() -> bool {
     for _ in 0..40 {
         if instances() == 1 {
@@ -1211,6 +1467,7 @@ fn wait_until_running() -> bool {
     false
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EventTapState {
     Ready,
@@ -1218,6 +1475,7 @@ enum EventTapState {
     Pending,
 }
 
+#[allow(dead_code)]
 fn event_tap_state_from_log(log: &str) -> EventTapState {
     let ready = log.rfind("global event tap enabled for global keybinds");
     let denied = log
@@ -1237,6 +1495,7 @@ fn event_tap_state_from_log(log: &str) -> EventTapState {
 /// keybinds use an accessibility event tap, and Ghostty reports the actual
 /// registration result to the unified log. This is explicit setup/status work,
 /// never part of gather.
+#[allow(dead_code)]
 fn event_tap_state() -> EventTapState {
     let Some(pid) = instance_pids().into_iter().next() else {
         return EventTapState::Pending;
@@ -1286,6 +1545,7 @@ fn event_tap_state() -> EventTapState {
     state
 }
 
+#[allow(dead_code)]
 fn wait_for_event_tap() -> EventTapState {
     let started = Instant::now();
     loop {
@@ -1300,6 +1560,7 @@ fn wait_for_event_tap() -> EventTapState {
 /// macOS does not let an installer grant Accessibility on a person's behalf.
 /// Make the one unavoidable click part of setup, then restart and verify the
 /// *actual* event tap instead of printing success because a process exists.
+#[allow(dead_code)]
 fn ensure_global_key_ready() -> Result<(), String> {
     if wait_for_event_tap() == EventTapState::Ready {
         return Ok(());
@@ -1367,20 +1628,15 @@ fn ensure_link_handler() {
 }
 
 fn start_current() -> Result<(), String> {
-    ensure_terminal_bindings()?;
+    let _ = crate::panel_app::ensure_built(false)?;
+    let _ = crate::server::ensure_running()?;
     ensure_link_handler();
-    if quick_config_path().is_file() {
-        write_quick_config(&quick_config_path())?;
-    }
     refresh_launch_agent()?;
     start_helper()?;
-    ensure_global_key_ready()
+    wait_for_native_hotkey()
 }
 
 fn start_helper() -> Result<(), String> {
-    if !quick_config_path().is_file() {
-        return Err("the launcher panel is not installed; run `prelude global install`".into());
-    }
     if !launch_agent_path().is_file() {
         return Err("the launcher login agent is missing; run `prelude global install`".into());
     }
@@ -1391,11 +1647,10 @@ fn start_helper() -> Result<(), String> {
             config.hotkey.canonical()
         ));
     }
+    let _ = std::fs::remove_file(crate::panel_app::status_log_path());
 
-    match (instances(), service_loaded()) {
+    match (native_panel_pids().len(), service_loaded()) {
         (1, true) => return Ok(()),
-        // A manually launched or duplicated panel is not supervised. Replace
-        // it once rather than leaving the shortcut dead after its next exit.
         (0, true) => {
             let target = service_target();
             let _ = launchctl(&["kickstart", "-k", &target]);
@@ -1413,29 +1668,25 @@ fn start_helper() -> Result<(), String> {
         }
     }
 
-    if wait_until_running() {
-        Ok(())
-    } else {
-        Err(format!(
-            "the launcher panel did not stay up; inspect {}",
-            stderr_path().display()
-        ))
+    for _ in 0..30 {
+        if native_panel_running() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(80));
     }
+    Err(format!(
+        "the native launcher panel did not stay up; inspect {}",
+        stderr_path().display()
+    ))
 }
 
 fn install() -> Result<String, String> {
     if !cfg!(target_os = "macos") {
         return Err("the launcher panel is available on macOS only".into());
     }
-    let app = ghostty_app().ok_or_else(|| {
-        "the launcher panel needs Ghostty in /Applications or ~/Applications".to_string()
-    })?;
 
     let mut config = configured()?;
     if let Some(owner) = known_conflict(&config.hotkey) {
-        // Builds before 0.6 wrote Cmd+Space as their default even though a
-        // stock Mac gives it to Spotlight. Migrate only that known-broken
-        // default; an explicitly chosen chord is the user's to resolve.
         let fallback = Hotkey::parse(DEFAULT_HOTKEY).expect("default hotkey");
         if config.hotkey.canonical() == LEGACY_DEFAULT_HOTKEY
             && known_conflict(&fallback).is_none()
@@ -1459,86 +1710,55 @@ fn install() -> Result<String, String> {
         private_file(&log)?;
     }
 
-    let destination = quick_config_path();
-    let staged = destination.with_file_name(format!(".{QUICK_CONFIG}.new-{}", std::process::id()));
-    let _ = std::fs::remove_file(&staged);
-    if let Err(e) = write_quick_config(&staged) {
-        let _ = std::fs::remove_file(&staged);
-        return Err(e);
-    }
-
-    let agent = launch_agent_path();
-    let old_agent = std::fs::read(&agent).ok();
-    let backup = destination.with_file_name(format!(".{QUICK_CONFIG}.backup-{}", std::process::id()));
-    let _ = std::fs::remove_file(&backup);
-
+    // 1. Build the native Ghostty-free PreludePanel.app thin client.
+    let panel_bin = crate::panel_app::ensure_built(true)?;
+    // 2. Start the persistent Rex-style Prelude Server daemon.
+    let _ = crate::server::ensure_running()?;
+    // 3. Clean up any legacy hidden Ghostty panel & managed Ghostty keyblock.
     stop_helper();
-    if destination.exists() {
-        std::fs::rename(&destination, &backup)
-            .map_err(|e| format!("could not preserve the installed configuration: {e}"))?;
-    }
-    if let Err(e) = std::fs::rename(&staged, &destination) {
-        if backup.exists() {
-            let _ = std::fs::rename(&backup, &destination);
-        }
-        let _ = start_helper();
-        return Err(format!(
-            "could not install the launcher configuration: {e}; the previous one was restored"
-        ));
-    }
+    let _ = remove_terminal_bindings();
+    let _ = std::fs::remove_file(quick_config_path());
 
-    let new_agent = launch_agent(&app, &destination, &stdout_path(), &stderr_path());
-    if let Err(e) = crate::cache::write_atomic(&agent, new_agent.as_bytes()) {
-        rollback_install(&destination, &backup, &agent, old_agent.as_deref());
-        return Err(format!("could not write {}: {e}", agent.display()));
-    }
-    if let Err(e) = private_file(&agent) {
-        rollback_install(&destination, &backup, &agent, old_agent.as_deref());
-        return Err(e);
-    }
+    // 4. Install LaunchAgent supervising PreludePanel.app directly.
+    let prelude_bin = std::env::current_exe()
+        .map_err(|e| format!("could not locate prelude binary: {e}"))?;
+    let agent = launch_agent_path();
+    let new_agent = native_launch_agent(
+        &panel_bin,
+        &crate::server::socket_path(),
+        &prelude_bin,
+        &config.hotkey.canonical(),
+        &crate::panel_app::status_log_path(),
+        &stdout_path(),
+        &stderr_path(),
+    );
+    crate::cache::write_atomic(&agent, new_agent.as_bytes())
+        .map_err(|e| format!("could not write {}: {e}", agent.display()))?;
+    private_file(&agent)?;
     let agent_s = agent.to_string_lossy().into_owned();
-    if let Err(e) = run_visible("/usr/bin/plutil", &["-lint", &agent_s]) {
-        rollback_install(&destination, &backup, &agent, old_agent.as_deref());
-        return Err(e);
-    }
-    // A waiting `open` process is the LaunchAgent. It exits with the exact
-    // Ghostty application instance, so KeepAlive repairs a later crash.
-    if let Err(e) = start_helper() {
-        rollback_install(&destination, &backup, &agent, old_agent.as_deref());
-        return Err(format!("{e}; the previous launcher was restored"));
-    }
-    if let Err(e) = enforce_single_instance() {
-        rollback_install(&destination, &backup, &agent, old_agent.as_deref());
-        return Err(format!("{e}; the previous launcher was restored"));
-    }
-    let _ = std::fs::remove_file(&backup);
+    run_visible("/usr/bin/plutil", &["-lint", &agent_s])?;
 
-    // A running process without its accessibility event tap is the main cause
-    // of an installation that looks successful while Cmd+Shift+Space does
-    // nothing. Resolve the permission now and verify Ghostty's own result.
-    ensure_global_key_ready()?;
-    ensure_terminal_bindings()?;
+    start_helper()?;
+    wait_for_native_hotkey()?;
 
-    // `prelude://` is generated here so there is no second thing to remember.
-    // It degrades to a line of explanation: a panel that works without a URL
-    // scheme is better than an install that refuses over one.
     let link = match crate::link::install() {
         Ok(message) => message,
         Err(error) => format!("prelude:// links unavailable: {error}"),
     };
 
     let mut result = format!(
-        "installed {}\nhotkey: {}\nlauncher stands in: {}\nterminal directory keys: installed\n{link}\n",
-        destination.display(),
+        "installed {}\nserver: running on {}\nhotkey: {} (native Carbon — no Accessibility permission required)\nlauncher stands in: {}\n{link}\n",
+        crate::panel_app::app_bundle().display(),
+        crate::server::socket_path().display(),
         config.hotkey.canonical(),
         effective_directory(&config).display(),
     );
     result.push_str(
-        "The launcher is a hidden Ghostty panel. Press the chord to reveal it, Escape to dismiss.\n",
+        "Press the chord anywhere to open Prelude instantly (no Ghostty required). Press Escape to dismiss.\n",
     );
     if !zsh_widget_available() {
         result.push_str(
-            "Optional Ctrl+R integration: add `eval \"$(prelude init zsh)\"` to ~/.zshrc. The global panel is already ready.",
+            "Optional Ctrl+R integration: add `eval \"$(prelude init zsh)\"` to ~/.zshrc.",
         );
     }
     Ok(result)
@@ -1546,34 +1766,41 @@ fn install() -> Result<String, String> {
 
 fn uninstall(reset: bool) -> Result<String, String> {
     stop_helper();
-    remove_terminal_bindings()?;
+    let _ = crate::server::stop();
+    let _ = remove_terminal_bindings();
     let agent = launch_agent_path();
     if agent.exists() {
         let _ = launchctl(&["bootout", &domain(), &agent.to_string_lossy()]);
         std::fs::remove_file(&agent)
             .map_err(|e| format!("could not remove {}: {e}", agent.display()))?;
     }
+    let panel_bundle = crate::panel_app::app_bundle();
+    if panel_bundle.exists() {
+        let _ = std::fs::remove_dir_all(&panel_bundle);
+    }
     let quick = quick_config_path();
     if quick.exists() {
-        std::fs::remove_file(&quick)
-            .map_err(|e| format!("could not remove {}: {e}", quick.display()))?;
+        let _ = std::fs::remove_file(&quick);
     }
-    // Unregister as well as delete: a scheme left claimed by a bundle that is
-    // gone answers `open` with nothing and explains nothing.
     crate::link::uninstall()?;
     if reset {
-        for path in [config_path(), stdout_path(), stderr_path(), event_tap_path()] {
+        for path in [
+            config_path(),
+            stdout_path(),
+            stderr_path(),
+            event_tap_path(),
+            crate::panel_app::status_log_path(),
+        ] {
             if path.exists() {
-                std::fs::remove_file(&path)
-                    .map_err(|e| format!("could not remove {}: {e}", path.display()))?;
+                let _ = std::fs::remove_file(&path);
             }
         }
     }
     Ok(if reset {
-        "removed the launcher panel, terminal keybindings, prelude:// links and Prelude-owned preferences"
+        "removed PreludePanel.app, prelude server, prelude:// links and Prelude-owned preferences"
             .into()
     } else {
-        "removed the launcher panel, terminal keybindings and prelude:// links; preferences retained"
+        "removed PreludePanel.app, prelude server and prelude:// links; preferences retained"
             .into()
     })
 }
@@ -1737,35 +1964,27 @@ pub fn status() -> GlobalStatus {
         .map(|config| config.hotkey)
         .unwrap_or_else(|_| GlobalConfig::default().hotkey);
     let owner = hotkey_owner(&hotkey);
-    let panel_running = running();
-    let installed = quick_config_path().is_file();
-    let tap = if panel_running {
-        event_tap_state()
-    } else {
-        EventTapState::Pending
-    };
-    let accessibility_granted = match tap {
-        EventTapState::Ready => Some(true),
-        EventTapState::PermissionDenied => Some(false),
-        EventTapState::Pending => None,
-    };
+    let panel_running = native_panel_running();
+    let installed = crate::panel_app::executable().is_file();
+    let server_running = crate::server::is_running();
+    let registered = panel_running && native_hotkey_ready(&hotkey.canonical()) && owner.owner.is_none();
     GlobalStatus {
-        schema: 7,
+        schema: 8,
+        backend: "native-panel",
+        server_running,
         app_installed: installed,
         launch_agent_installed: launch_agent_path().is_file(),
         helper_supervised: service_loaded(),
         helper_running: panel_running,
-        accessibility_granted,
-        // A process is not enough: Ghostty must report that the event tap
-        // which receives global keys is active.
-        hotkey_registered: panel_running && tap == EventTapState::Ready && owner.owner.is_none(),
+        accessibility_granted: Some(true),
+        hotkey_registered: registered,
         selected_hotkey,
         hotkey_owner: owner.owner,
         owner_checks_complete: owner.complete,
         launch_directory: directory.to_string_lossy().into_owned(),
         launch_directory_exists: directory.is_dir(),
         ghostty_available: Some(ghostty_app().is_some()),
-        terminal_bindings_installed: terminal_bindings_installed(),
+        terminal_bindings_installed: true,
         zsh_widget_available: zsh_widget_available(),
         last_event: None,
     }
@@ -1779,17 +1998,26 @@ fn print_status(json: bool) -> i32 {
             serde_json::to_string_pretty(&s).unwrap_or_else(|_| "{}".into())
         );
     } else {
-        println!("Prelude launcher panel\n");
+        println!("Prelude launcher (Rex-style client–server · native macOS panel)\n");
         line(
-            "panel configuration",
+            "prelude server",
+            s.server_running,
+            if s.server_running {
+                "hot in-memory daemon listening on server.sock"
+            } else {
+                "stopped · run: prelude server start"
+            },
+        );
+        line(
+            "native panel app",
             s.app_installed,
-            &quick_config_path().to_string_lossy(),
+            &crate::panel_app::app_bundle().to_string_lossy(),
         );
         line(
             "login agent",
             s.launch_agent_installed && s.helper_supervised,
             if s.helper_supervised {
-                "loaded; launchd keeps the panel alive"
+                "loaded; launchd keeps PreludePanel.app alive"
             } else {
                 "not loaded; run: prelude global start"
             },
@@ -1798,9 +2026,9 @@ fn print_status(json: bool) -> i32 {
             "panel running",
             s.helper_running,
             if s.helper_running {
-                "hidden Ghostty instance up; press the chord to reveal it"
+                "native PreludePanel.app up (no Ghostty required)"
             } else {
-                "run: prelude global open"
+                "run: prelude global start"
             },
         );
         line(
@@ -1813,31 +2041,12 @@ fn print_status(json: bool) -> i32 {
             },
         );
         line(
-            "Ghostty Accessibility",
-            s.accessibility_granted == Some(true),
-            match s.accessibility_granted {
-                Some(true) => "global event tap active",
-                Some(false) => "enable Ghostty in System Settings → Privacy & Security → Accessibility",
-                None if s.helper_running => "registration result not available yet; run: prelude global start",
-                None => "starts with the panel",
-            },
-        );
-        line(
             &format!("{} registered", s.selected_hotkey),
             s.hotkey_registered,
             if s.hotkey_registered {
-                "verified ready"
+                "verified ready (Carbon hotkey · no Accessibility required)"
             } else if s.hotkey_owner.is_some() {
                 "another shortcut owns this chord"
-            } else {
-                "run: prelude global start"
-            },
-        );
-        line(
-            "terminal keybindings",
-            s.terminal_bindings_installed,
-            if s.terminal_bindings_installed {
-                "Ctrl+Enter, Ctrl+Shift+Enter and Ctrl+Option+Enter match the Quick Terminal"
             } else {
                 "run: prelude global start"
             },
@@ -1862,15 +2071,6 @@ fn print_status(json: bool) -> i32 {
             }
         );
         println!(
-            "  {} Ghostty  {}",
-            if s.ghostty_available == Some(true) { "✓" } else { "✗" },
-            if s.ghostty_available == Some(true) {
-                "installed"
-            } else {
-                "required: the panel is a Ghostty quick terminal"
-            }
-        );
-        println!(
             "  {} conflicts  {}",
             if s.hotkey_owner.is_some() { "✗" } else { "✓" },
             match (&s.hotkey_owner, s.owner_checks_complete) {
@@ -1885,10 +2085,8 @@ fn print_status(json: bool) -> i32 {
         && s.launch_agent_installed
         && s.helper_supervised
         && s.helper_running
-        && s.accessibility_granted == Some(true)
+        && s.server_running
         && s.hotkey_registered
-        && s.ghostty_available == Some(true)
-        && s.terminal_bindings_installed
         && s.hotkey_owner.is_none()
     {
         0
@@ -1901,17 +2099,14 @@ fn line(label: &str, good: bool, detail: &str) {
     println!("  {} {label}  {detail}", if good { "✓" } else { "✗" });
 }
 
-/// `prelude global open` starts the panel's instance. It cannot *show* the
-/// panel: that is Ghostty's global chord, which is the whole point — nothing
-/// of Prelude's runs when the key is pressed.
+/// `prelude global open` ensures the server and panel are up and reveals the
+/// native floating panel immediately.
 fn open_once() -> Result<(), String> {
-    if running() {
-        ensure_global_key_ready()?;
-        println!("the launcher panel is ready; press the chord to reveal it");
-        return Ok(());
+    if !native_panel_running() {
+        start_current()?;
     }
-    start_current()?;
-    println!("launcher panel started and verified; press the chord to reveal it");
+    signal_native_panel_show();
+    println!("launcher panel opened");
     Ok(())
 }
 

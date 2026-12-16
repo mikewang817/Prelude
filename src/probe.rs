@@ -2,9 +2,26 @@
 //!
 //! Beats inferring from $LANG — this measures what actually happened.
 
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
+use std::os::fd::AsRawFd;
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+const POLLIN: i16 = 0x0001;
+
+unsafe extern "C" {
+    unsafe fn poll(fds: *mut PollFd, nfds: u32, timeout: i32) -> i32;
+}
 
 pub fn ambiguous_width() -> Option<usize> {
+    if !std::io::stdout().is_terminal() {
+        return None;
+    }
     let mut tty_out = std::fs::OpenOptions::new().write(true).open("/dev/tty").ok()?;
     let mut tty_in = std::fs::File::open("/dev/tty").ok()?;
     let saved = crate::tty::raw_mode()?;
@@ -17,15 +34,28 @@ pub fn ambiguous_width() -> Option<usize> {
 
         let mut resp = Vec::new();
         let mut buf = [0u8; 32];
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-        while std::time::Instant::now() < deadline && !resp.contains(&b'R') {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        while !resp.contains(&b'R') {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let mut pfd = PollFd {
+                fd: tty_in.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { poll(&mut pfd, 1, left.as_millis().min(300) as i32) };
+            if ready <= 0 || (pfd.revents & POLLIN) == 0 {
+                break;
+            }
             match tty_in.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) | Err(_) => break,
                 Ok(n) => resp.extend_from_slice(&buf[..n]),
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
             }
         }
         let _ = tty_out.write_all(b"\r \r"); // wipe the probe character
+        let _ = tty_out.flush();
         let s = String::from_utf8_lossy(&resp);
         let (_, after) = s.split_once(';')?;
         let col: usize = after.trim_end_matches(['R', '\u{1b}', '[']).trim().parse().ok()?;

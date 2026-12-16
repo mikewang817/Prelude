@@ -35,10 +35,10 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-/// How often the thread wakes to look. Cheap enough to be frequent, because
-/// the case that matters is "copy something, press the chord" — a minute-long
-/// interval would answer a question nobody was still asking.
-const TICK: Duration = Duration::from_secs(3);
+/// How often the thread wakes to look. Cheap enough to be frequent — thirteen
+/// `stat` calls cost ~40µs — because the case that matters is "copy something,
+/// press the chord" half a second later.
+const TICK: Duration = Duration::from_millis(500);
 
 /// A gather happens on a changed input, or this long after the last one
 /// regardless — the mtime probe cannot see everything, and a slow source
@@ -133,6 +133,7 @@ pub fn keep_current(socket: PathBuf, widths: Vec<usize>, tw: usize, cols: usize)
 /// from, the home list an empty query shows, and the catalogue the scopes
 /// parse.
 fn rebuild(widths: &[usize], tw: usize, cols: usize) {
+    crate::compute::ensure_fileindex();
     let items = crate::cache::gather();
     if items.is_empty() {
         return;
@@ -146,6 +147,13 @@ fn rebuild(widths: &[usize], tw: usize, cols: usize) {
         (cache.join("list.txt"), root_feed.as_bytes().to_vec()),
         (cache.join("home.txt"), home_feed.as_bytes().to_vec()),
     ];
+    let mixins: Vec<&crate::item::Item> = items
+        .iter()
+        .filter(|it| matches!(it.kind, crate::item::Kind::App | crate::item::Kind::File))
+        .collect();
+    if let Ok(json) = serde_json::to_vec(&mixins) {
+        snapshot.push((cache.join("root-mixins.json"), json));
+    }
     if let Ok(json) = serde_json::to_vec(&items) {
         snapshot.push((cache.join("search-items.json"), json));
     }

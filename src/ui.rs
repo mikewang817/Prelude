@@ -515,13 +515,23 @@ pub fn search() -> i32 {
     let static_path = crate::paths::cache().join("list.txt");
     let home_path = crate::paths::cache().join("home.txt");
     let items_path = crate::paths::cache().join("search-items.json");
-    // One gather's answer in three files: staged, then renamed together, and
+    let mixins_path = crate::paths::cache().join("root-mixins.json");
+    // One gather's answer in four files: staged, then renamed together, and
     // skipped entirely where the bytes have not moved — which for a catalogue
-    // of four hundred kilobytes is most launches.
+    // of four hundred kilobytes is most launches. `root-mixins.json` holds
+    // only applications and live project files (~15KB) so hot keystrokes never
+    // deserialize the entire 300KB+ catalogue.
     let mut snapshot = vec![
         (static_path.clone(), root_feed.as_bytes().to_vec()),
         (home_path, home_feed.as_bytes().to_vec()),
     ];
+    let mixins: Vec<&Item> = items
+        .iter()
+        .filter(|it| matches!(it.kind, Kind::App | Kind::File))
+        .collect();
+    if let Ok(json) = serde_json::to_vec(&mixins) {
+        snapshot.push((mixins_path, json));
+    }
     if let Ok(json) = serde_json::to_vec(&items) {
         snapshot.push((items_path, json));
     }
@@ -754,7 +764,7 @@ pub fn object_of(item: &Item) -> Option<(&str, bool)> {
     })
 }
 
-fn revealable_path(item: &Item) -> bool {
+pub(crate) fn revealable_path(item: &Item) -> bool {
     object_of(item).is_some()
 }
 
@@ -805,7 +815,7 @@ pub fn terminal_directory(item: &Item) -> Option<std::path::PathBuf> {
 
 /// What the Ctrl+Shift+Enter footer column should say, which is wherever
 /// `terminal_directory` is actually about to send the terminal.
-fn terminal_label(item: &Item) -> &'static str {
+pub(crate) fn terminal_label(item: &Item) -> &'static str {
     if !item.get("cwd").is_empty() {
         "Terminal in project"
     } else if object_of(item).is_some_and(|(_, directory)| directory) {

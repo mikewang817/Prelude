@@ -56,7 +56,10 @@ impl Spec {
     }
 
     pub fn executable(&self) -> Option<PathBuf> {
-        crate::exec::which(self.name)
+        cached_executables()
+            .iter()
+            .find(|(name, _)| *name == self.name)
+            .and_then(|(_, path)| path.clone())
     }
 
     /// The conventional settings path, whether or not the file exists. Quick
@@ -376,11 +379,36 @@ pub fn get(name: &str) -> Option<&'static Spec> {
     SPECS.iter().find(|spec| spec.name == name)
 }
 
-pub fn installed() -> Vec<&'static str> {
-    SPECS
+type CachedExecutables = (std::ffi::OsString, Vec<(&'static str, Option<PathBuf>)>);
+
+/// Resolve every registered Agent CLI against `$PATH` once per process (and
+/// recompute if `$PATH` ever changes). Avoids hundreds of repeated `stat()`
+/// syscalls across `summary`, `skills`, and keystroke helpers.
+fn cached_executables() -> Vec<(&'static str, Option<PathBuf>)> {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<CachedExecutables>> = Mutex::new(None);
+    let path_env = std::env::var_os("PATH").unwrap_or_default();
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((cached_path, entries)) = guard.as_ref() {
+            if *cached_path == path_env {
+                return entries.clone();
+            }
+        }
+    }
+    let entries: Vec<(&'static str, Option<PathBuf>)> = SPECS
         .iter()
-        .filter(|spec| spec.executable().is_some())
-        .map(|spec| spec.name)
+        .map(|spec| (spec.name, crate::exec::which(spec.name)))
+        .collect();
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((path_env, entries.clone()));
+    }
+    entries
+}
+
+pub fn installed() -> Vec<&'static str> {
+    cached_executables()
+        .into_iter()
+        .filter_map(|(name, path)| path.is_some().then_some(name))
         .collect()
 }
 
